@@ -1409,6 +1409,7 @@ class GiftVoucherService:
         self,
         *,
         status: str | None = None,
+        exclude_statuses: list[str] | None = None,
         delivery_status: str | None = None,
         gift_category: str | None = None,
         is_digital_gift_opened: bool | None = None,
@@ -1423,6 +1424,7 @@ class GiftVoucherService:
         """Return paginated vouchers with optional admin and interservice filters."""
         return await self._repo.list_all(
             status=status,
+            exclude_statuses=exclude_statuses,
             delivery_status=delivery_status,
             gift_category=gift_category,
             is_digital_gift_opened=is_digital_gift_opened,

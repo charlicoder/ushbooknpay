@@ -233,6 +233,7 @@ class GiftVoucherRepository:
         self,
         *,
         status: str | None = None,
+        exclude_statuses: list[str] | None = None,
         delivery_status: str | None = None,
         gift_category: str | None = None,
         is_digital_gift_opened: bool | None = None,
@@ -253,6 +254,10 @@ class GiftVoucherRepository:
         base = select(GiftVoucher)
         if status:
             base = base.where(GiftVoucher.status == status)
+        if exclude_statuses:
+            excluded = [s.strip().lower() for s in exclude_statuses if s and s.strip()]
+            if excluded:
+                base = base.where(func.lower(GiftVoucher.status).notin_(excluded))
         if delivery_status:
             base = base.where(GiftVoucher.delivery_status == delivery_status)
         if gift_category:

@@ -792,6 +792,7 @@ async def list_all_vouchers(
     _: RequireAppToken,
     session: DBSession,
     status_filter: str | None = Query(default=None, alias="status", description="Filter by voucher status."),
+    exclude_statuses: str | None = Query(default=None, description="Comma-separated voucher statuses to exclude (e.g. 'pending,payment_pending,created,cancelled')."),
     delivery_status: str | None = Query(default=None, description="Optional filter by delivery status (e.g. 'ordered', 'ready_to_go', 'on_the_way', 'delivered', 'received')."),
     gift_category: str | None = Query(default=None, description="Optional filter by gift category (e.g. 'service', 'digital', 'physical')."),
     is_digital_gift_opened: bool | None = Query(default=None, description="Optional filter by whether digital gift has been opened."),
@@ -846,6 +847,12 @@ async def list_all_vouchers(
         paginated = make_paginated_response(items, count=total, page=p_page, page_size=desk_page_size)
         return JSONResponse(status_code=status.HTTP_200_OK, content=paginated.model_dump(mode="json"))
     p_status = _val(status_filter)
+    p_exclude_statuses_raw = _val(exclude_statuses)
+    p_exclude_statuses = (
+        [s.strip().lower() for s in str(p_exclude_statuses_raw).split(",") if s.strip()]
+        if p_exclude_statuses_raw
+        else None
+    )
     p_delivery_status = _val(delivery_status)
     p_gift_category = _val(gift_category)
     p_is_digital_gift_opened = _val(is_digital_gift_opened)
@@ -875,6 +882,8 @@ async def list_all_vouchers(
         list_kwargs["created_at"] = p_created_at
     if p_payment_through is not None:
         list_kwargs["payment_through"] = p_payment_through
+    if p_exclude_statuses:
+        list_kwargs["exclude_statuses"] = p_exclude_statuses
 
     vouchers, total = await svc.list_all(**list_kwargs)
     items = [_voucher_to_response(v) for v in vouchers]
