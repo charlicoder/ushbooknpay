@@ -171,6 +171,7 @@ class BookingSessionItem(BaseModel):
     services: list[BookingServiceItem] = Field(min_length=1, max_length=MAX_SERVICES_PER_BOOKING)
     addons: list[dict[str, Any]] | None = Field(default=None, alias="selectedAddons")
     extra_minutes: int = Field(default=0, alias="extraMinutes", ge=0, le=1440)
+    extra_price: str | Decimal | float | None = Field(default=None, alias="extraPrice")
     appointment_time: str | None = Field(default=None, alias="appointmentTime")
     appointment_start: LocalDateTime | None = Field(default=None, alias="appointmentStart")
 
@@ -1347,6 +1348,8 @@ class BookingListItem(BaseModel):
     payment_type: str = "service"
     status: str
     payment_status: str
+    completed_at: LocalDateTime | None = None
+    completed_therapist_services: list[dict[str, Any]] | None = None
     payment_id: str | None = None
     payment_provider: str | None = None
     payment_gateway: str | None = None
@@ -1438,6 +1441,8 @@ class BookingDetailResponse(BaseModel):
     payment_type: str = "service"
     status: str
     payment_status: str
+    completed_at: LocalDateTime | None = None
+    completed_therapist_services: list[dict[str, Any]] | None = None
     payment_id: str | None = None
     payment_provider: str | None = None
     payment_gateway: str | None = None

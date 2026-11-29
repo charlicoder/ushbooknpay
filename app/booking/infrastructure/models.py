@@ -212,6 +212,17 @@ class Booking(Base):
     payment_status: Mapped[str] = mapped_column(
         String(30), nullable=False, default=PaymentStatus.NOT_INITIATED.value
     )
+    # Exact timestamp when the booking was marked completed (nullable for legacy/non-completed rows)
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    # Authoritative per-therapist completion ledger populated on completion (and refreshed
+    # when an admin updates therapists on a completed booking). Records who served which
+    # services, add-ons, extra minutes, and exact divided price shares for sales reporting.
+    # Nullable for 100% backward compatibility with legacy rows.
+    completed_therapist_services: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
 
     # ── Booking Type ──────────────────────────────────────────────────────────
     booking_type: Mapped[str] = mapped_column(

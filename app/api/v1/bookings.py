@@ -332,6 +332,8 @@ def _booking_to_list_item(b: object) -> BookingListItem:
         payment_type=getattr(b, "payment_type", "service") or "service",
         status=b.status,
         payment_status=b.payment_status,
+        completed_at=getattr(b, "completed_at", None),
+        completed_therapist_services=getattr(b, "completed_therapist_services", None),
         payment_id=_safe_str(getattr(b, "payment_id", None)),
         payment_provider=_safe_str(getattr(b, "payment_provider", None)),
         payment_gateway=_safe_str(getattr(b, "payment_gateway", None)),
@@ -438,6 +440,8 @@ def _booking_to_detail(booking: object) -> BookingDetailResponse:
         payment_type=_safe_str(getattr(b, "payment_type", None)) or "service",
         status=b.status,
         payment_status=b.payment_status,
+        completed_at=getattr(b, "completed_at", None),
+        completed_therapist_services=getattr(b, "completed_therapist_services", None),
         payment_id=_safe_str(getattr(b, "payment_id", None)),
         payment_provider=_safe_str(getattr(b, "payment_provider", None)),
         payment_gateway=_safe_str(getattr(b, "payment_gateway", None)),
@@ -1061,6 +1065,7 @@ async def create_booking(
         body.discount_requested_by
         or (body.pricing_details.get("discount_requested_by") if body.pricing_details else None)
         or (body.pricing_details.get("discountRequestedBy") if body.pricing_details else None)
+        or (body.voucher_data.get("discount_requested_by") if isinstance(body.voucher_data, dict) else None)
     )
     validated_discount_requested_by: str | None = None
 
@@ -1076,6 +1081,7 @@ async def create_booking(
             body.discount
             or (body.pricing_details.get("discount") if body.pricing_details else None)
             or (body.pricing_details.get("discount_amount") if body.pricing_details else None)
+            or (body.voucher_data.get("discount") if isinstance(body.voucher_data, dict) else None)
             or "0"
         )
         try:
@@ -1270,6 +1276,8 @@ async def create_booking(
             sessions=sessions_for_booking,
             extra_price=pricing.price_for_extra_minutes,
             discount=pricing.discount,
+            arrangement_price=pricing.arrangement_price,
+            addon_price=pricing.addon_price,
         )
         if _session_plan is not None:
             sessions_for_booking = _disc_sessions
@@ -2144,6 +2152,7 @@ async def update_booking(
                 is_loyalty_booking=str(getattr(booking, "booking_type", "")) == "loyalty",
                 branch_id=str(body.branch_id) if body.branch_id else str(getattr(booking, "branch_id", "") or ""),
                 exclude_booking_id=str(booking_id),
+                is_home_service=(str(getattr(booking, "booking_type", "") or "").lower() in ("home_service", "home")),
             )
             if was_parked:
                 # Parked bookings hold no slot. Only a real change of the session start times

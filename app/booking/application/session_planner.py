@@ -109,8 +109,20 @@ async def _therapist_snapshot(
     return snap
 
 
-def _enrich_addons(raw_addons: list[dict[str, Any]] | None, db_arrangement: dict[str, Any]) -> list[dict[str, Any]]:
-    """Prefer ushauth add-on name/price/duration (source of truth) over client values."""
+def _enrich_addons(
+    raw_addons: list[dict[str, Any]] | None,
+    db_arrangement: dict[str, Any],
+    *,
+    is_package_session: bool = False,
+    preserve_client_prices: bool = False,
+) -> list[dict[str, Any]]:
+    """Prefer ushauth add-on name/price/duration (source of truth) over client values.
+
+    For packaged service sessions, add-ons are included as part of the package so their
+    price is always ``0.000`` and never added on top of the packaged price.
+    When ``preserve_client_prices`` is True (gift voucher redemption), explicit client-provided
+    addon prices (e.g. discounted voucher addon prices) are kept.
+    """
     db_by_id = {
         str(a.get("id") or a.get("addon_id")): a
         for a in (db_arrangement.get("addons") or [])
@@ -125,10 +137,12 @@ def _enrich_addons(raw_addons: list[dict[str, Any]] | None, db_arrangement: dict
         merged = dict(a)
         if db:
             merged["name"] = db.get("name") or a.get("name")
-            if db.get("price") is not None:
+            if db.get("price") is not None and not (preserve_client_prices and a.get("price") is not None):
                 merged["price"] = db.get("price")
             if db.get("duration_minutes") is not None:
                 merged["duration_minutes"] = db.get("duration_minutes")
+        if is_package_session:
+            merged["price"] = "0.000"
         out.append(merged)
     return out
 
@@ -141,6 +155,8 @@ async def _build_one_session(
     is_loyalty_booking: bool,
     package_ctx: dict[str, dict[str, Any]] | None = None,
     is_home_service: bool = False,
+    preserve_client_prices: bool = False,
+    package_price_override: Decimal | None = None,
 ) -> dict[str, Any]:
     arr_id = item.service_arrangement_id
     svc_items = [
@@ -153,6 +169,25 @@ async def _build_one_session(
         is_home_service=is_home_service,
     )
     apply_package_context(entries, svc_items, position, package_ctx or {})
+
+    # For discounted gift voucher redemptions, preserve the voucher's discounted prices
+    if preserve_client_prices:
+        if package_ctx and package_price_override is not None and position == 0:
+            for e in entries:
+                if e.get("package_id") or e.get("package_price"):
+                    e["base_price"] = f"{package_price_override:.3f}"
+                    e["package_price"] = f"{package_price_override:.3f}"
+                    if isinstance(e.get("service_data"), dict):
+                        e["service_data"] = {**e["service_data"], "base_price": f"{package_price_override:.3f}"}
+                    break
+        elif not package_ctx:
+            for e, src in zip(entries, svc_items):
+                raw_bp = getattr(src, "base_price", None)
+                if raw_bp is not None and str(raw_bp).strip() != "":
+                    dec_bp = _to_decimal(raw_bp)
+                    e["base_price"] = f"{dec_bp:.3f}"
+                    if isinstance(e.get("service_data"), dict):
+                        e["service_data"] = {**e["service_data"], "base_price": f"{dec_bp:.3f}"}
 
     db_arr: dict[str, Any] = {}
     if arr_id:
@@ -189,6 +224,34 @@ async def _build_one_session(
     )
 
     primary_sd = entries[0].get("service_data") or {}
+    is_package_session = bool(package_ctx) or any(
+        bool(
+            e.get("package_id")
+            or e.get("package_price")
+            or (e.get("service_data") or {}).get("is_packaged_services")
+            or (e.get("service_data") or {}).get("package_id")
+        )
+        for e in entries
+    )
+    raw_extra_override = getattr(item, "extra_price", None)
+    # Use explicit extra_price when preserving client prices OR when a single session combines
+    # multiple services (e.g. unified home service voucher session where each service has its own
+    # extra-time rate and extra_minutes is the sum across those services).
+    extra_price_override = (
+        _to_decimal(raw_extra_override)
+        if (
+            (preserve_client_prices or len(entries) > 1)
+            and raw_extra_override is not None
+            and str(raw_extra_override).strip() != ""
+            and _to_decimal(raw_extra_override) > Decimal("0")
+        )
+        else None
+    )
+    resolved_extra_unit_price = (
+        (primary_sd.get("home_price_for_extra_minutes") or primary_sd.get("price_for_extra_minutes"))
+        if is_home_service
+        else primary_sd.get("price_for_extra_minutes")
+    )
     return build_session(
         position=position,
         start=_start_of(item, appointment_date),
@@ -197,10 +260,16 @@ async def _build_one_session(
         arrangement_id=arr_id,
         arrangement_data=arr_data,
         services=entries,
-        addons=_enrich_addons(item.addons, db_arr),
+        addons=_enrich_addons(
+            item.addons,
+            db_arr,
+            is_package_session=is_package_session,
+            preserve_client_prices=preserve_client_prices,
+        ),
         extra_minutes=item.extra_minutes,
         extra_unit_minutes=primary_sd.get("extra_minutes"),
-        extra_unit_price=primary_sd.get("price_for_extra_minutes"),
+        extra_unit_price=resolved_extra_unit_price,
+        extra_price_override=extra_price_override,
         secondary_therapist_id=item.secondary_therapist_id,
         secondary_therapist_data=secondary_data,
         tertiary_therapist_id=getattr(item, "tertiary_therapist_id", None),
@@ -286,6 +355,8 @@ async def plan_sessions(
     branch_id: str | None = None,
     exclude_booking_id: str | None = None,
     is_home_service: bool = False,
+    preserve_client_prices: bool = False,
+    package_price_override: Decimal | None = None,
 ) -> SessionPlan:
     """
     Build + validate the stored sessions for a request.
@@ -300,13 +371,18 @@ async def plan_sessions(
 
     try:
         package_ctx = await resolve_package_context(
-            ushauth, items, allow_component_swap=bool(exclude_booking_id)
+            ushauth,
+            items,
+            allow_component_swap=bool(exclude_booking_id),
+            is_home_service=is_home_service,
         )
         built = await asyncio.gather(
             *(
                 _build_one_session(
                     ushauth, it, idx, appointment_date, is_loyalty_booking, package_ctx,
                     is_home_service=is_home_service,
+                    preserve_client_prices=preserve_client_prices,
+                    package_price_override=package_price_override,
                 )
                 for idx, it in enumerate(items)
             )

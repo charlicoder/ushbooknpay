@@ -168,13 +168,18 @@ def mirror_legacy_fields(services: list[dict[str, Any]]) -> dict[str, Any]:
     flat_addons: list[dict[str, Any]] = []
     for s in services:
         flat_addons.extend(s.get("addons") or [])
-    price = primary.get("price_for_extra_time")
+    extra_prices = [
+        Decimal(str(s["price_for_extra_time"]))
+        for s in services
+        if s.get("price_for_extra_time") not in (None, "")
+    ]
+    total_extra_price = sum(extra_prices, Decimal("0")) if extra_prices else None
     return {
         "service_id": uuid.UUID(primary["service_id"]) if _is_uuid(primary.get("service_id")) else None,
         "service_data": primary.get("service_data") or {},
         "addons": flat_addons,
         "extra_time": sum(_to_int(s.get("extra_time")) for s in services),
-        "price_for_extra_time": Decimal(str(price)) if price not in (None, "") else None,
+        "price_for_extra_time": total_extra_price,
     }
 
 

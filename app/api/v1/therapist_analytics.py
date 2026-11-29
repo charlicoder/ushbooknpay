@@ -177,6 +177,140 @@ class TherapistFullAnalyticsResponse(BaseModel):
 
 # ── Unified Analytics Endpoint ─────────────────────────────────────────────────
 
+def _is_package_booking(b: Booking) -> bool:
+    sd = b.service_data if isinstance(b.service_data, dict) else {}
+    vd = b.voucher_data if isinstance(b.voucher_data, dict) else {}
+    svcs = b.services if isinstance(b.services, list) else []
+    sessions = b.sessions if isinstance(b.sessions, list) else []
+
+    if (
+        sd.get("package_id")
+        or sd.get("package_name")
+        or sd.get("is_packaged_services")
+        or vd.get("is_package")
+        or vd.get("package_id")
+        or vd.get("package_name")
+    ):
+        return True
+    if any(
+        isinstance(s, dict)
+        and (
+            s.get("package_id")
+            or s.get("package_name")
+            or s.get("package_price")
+            or s.get("is_packaged_services")
+            or (s.get("service_data") or {}).get("package_id")
+            or (s.get("service_data") or {}).get("is_packaged_services")
+        )
+        for s in svcs
+    ):
+        return True
+    if any(
+        isinstance(s, dict)
+        and (
+            s.get("package_id")
+            or s.get("package_name")
+            or s.get("is_packaged_services")
+            or any(
+                isinstance(sv, dict) and (sv.get("package_id") or sv.get("package_name") or sv.get("is_packaged_services"))
+                for sv in (s.get("services") or [])
+            )
+        )
+        for s in sessions
+    ):
+        return True
+    if "package" in str(sd.get("name") or "").lower():
+        return True
+    if len(sessions) > 1:
+        prices = [float(s.get("session_price") or s.get("services_price") or 0) for s in sessions if isinstance(s, dict)]
+        if any(p > 0 for p in prices) and any(p == 0 for p in prices):
+            return True
+    return False
+
+
+def _therapist_booking_share(b: Booking, therapist_id: uuid.UUID) -> float:
+    """Compute this therapist's share of booking total_amount.
+
+    For packaged (or multi-therapist) bookings:
+    - If sessions carry distinct non-zero service prices for every session (service-wise split),
+      allocate proportionally by session service price (and split equally across therapists on the same session).
+    - Otherwise divide total_amount equally among all unique therapists involved in the booking.
+    """
+    total = float(b.total_amount or 0)
+    if total <= 0:
+        return 0.0
+
+    tid_str = str(therapist_id).lower()
+
+    # Authoritative persisted completion ledger (preferred when available)
+    ledger = getattr(b, "completed_therapist_services", None)
+    if isinstance(ledger, list) and len(ledger) > 0:
+        matched_sum = sum(
+            float(entry.get("total_price") or 0)
+            for entry in ledger
+            if isinstance(entry, dict) and str(entry.get("therapist_id") or "").strip().lower() == tid_str
+        )
+        return round(matched_sum, 3)
+
+    sessions = [s for s in (b.sessions or []) if isinstance(s, dict)] if isinstance(b.sessions, list) else []
+
+    session_groups: list[tuple[list[str], float]] = []
+    all_unique_tids: list[str] = []
+
+    def _add_unique(tid_val: Any) -> str | None:
+        if not tid_val:
+            return None
+        s = str(tid_val).strip().lower()
+        if not s or s == "none":
+            return None
+        if s not in all_unique_tids:
+            all_unique_tids.append(s)
+        return s
+
+    for sess in sessions:
+        sess_tids: list[str] = []
+        for k in ("therapist_id", "secondary_therapist_id", "tertiary_therapist_id"):
+            v = sess.get(k)
+            if not v:
+                data_key = k.replace("_id", "_data")
+                if isinstance(sess.get(data_key), dict):
+                    v = sess[data_key].get("id")
+            norm = _add_unique(v)
+            if norm and norm not in sess_tids:
+                sess_tids.append(norm)
+        sess_price = float(sess.get("services_price") or sess.get("session_price") or 0)
+        if sess_tids:
+            session_groups.append((sess_tids, sess_price))
+
+    # Include booking-level therapists if not already captured
+    _add_unique(b.therapist_id)
+    _add_unique(getattr(b, "secondary_therapist_id", None))
+    _add_unique(getattr(b, "tertiary_therapist_id", None))
+
+    if len(all_unique_tids) <= 1:
+        return total
+
+    # Service-wise division when every session has a positive service price (not carrier-zero pattern)
+    if (
+        len(session_groups) > 1
+        and all(p > 0 for _, p in session_groups)
+    ):
+        sum_prices = sum(p for _, p in session_groups)
+        if sum_prices > 0:
+            share = 0.0
+            for sess_tids, p in session_groups:
+                if tid_str in sess_tids:
+                    sess_share = total * (p / sum_prices)
+                    share += sess_share / len(sess_tids)
+            if share > 0:
+                return round(share, 3)
+
+    # Equal division across all unique therapists involved
+    if tid_str in all_unique_tids:
+        return round(total / len(all_unique_tids), 3)
+    return 0.0
+
+
 @router.get(
     "/{therapist_id}/analytics/",
     response_model=TherapistFullAnalyticsResponse,
@@ -210,19 +344,26 @@ async def get_therapist_analytics(
 
     now_utc = datetime.now(timezone.utc)
 
-    # ── 1. Query Bookings for this Therapist ──
+    # ── 1. Query Bookings for this Therapist (primary, secondary, tertiary, or session therapist) ──
+    from sqlalchemy import cast, String as SAString
+    tid_text = str(therapist_id)
     booking_stmt = (
         select(Booking)
         .where(
             or_(
                 Booking.therapist_id == therapist_id,
                 Booking.secondary_therapist_id == therapist_id,
+                cast(Booking.sessions, SAString).ilike(f"%{tid_text}%"),
+                cast(Booking.completed_therapist_services, SAString).ilike(f"%{tid_text}%"),
             )
         )
         .order_by(Booking.appointment_start.desc().nullslast(), Booking.appointment_date.desc())
     )
     booking_res = await session.execute(booking_stmt)
     bookings = booking_res.scalars().all()
+    booking_shares: dict[uuid.UUID, float] = {
+        b.id: _therapist_booking_share(b, therapist_id) for b in bookings
+    }
 
     # Extract therapist name if present
     therapist_name: str | None = None
@@ -280,15 +421,15 @@ async def get_therapist_analytics(
     )
     reliability_score = max(0.0, round(100.0 - (cancellation_rate + no_show_rate), 1))
 
-    # Revenue & Pricing sums
-    gross_sales = sum(float(b.total_amount or 0) for b in bookings if str(b.status).lower() != "cancelled")
-    completed_sales = sum(float(b.total_amount or 0) for b in completed_b)
+    # Revenue & Pricing sums (using therapist's divided share for packages / multi-therapist bookings)
+    gross_sales = sum(booking_shares.get(b.id, 0.0) for b in bookings if str(b.status).lower() != "cancelled")
+    completed_sales = sum(booking_shares.get(b.id, 0.0) for b in completed_b)
     discount_total = sum(float(b.discount or 0) for b in bookings if str(b.status).lower() != "cancelled")
     addon_rev = sum(float(b.addon_price or 0) for b in bookings if str(b.status).lower() != "cancelled")
     extra_time_rev = sum(float(b.price_for_extra_minutes or 0) for b in bookings if str(b.status).lower() != "cancelled")
 
     pending_rev = sum(
-        float(b.total_amount or 0)
+        booking_shares.get(b.id, 0.0)
         for b in bookings
         if str(b.status).lower() != "cancelled" and str(b.payment_status).lower() in ("pending", "not_initiated", "partial")
     )
@@ -307,7 +448,7 @@ async def get_therapist_analytics(
             monthly_dict[m_key]["count"] += 1
             if str(b.status).lower() == "completed":
                 monthly_dict[m_key]["completed"] += 1
-                monthly_dict[m_key]["revenue"] += float(b.total_amount or 0)
+                monthly_dict[m_key]["revenue"] += booking_shares.get(b.id, 0.0)
 
     sorted_months = sorted(monthly_dict.keys(), reverse=True)[:12]
     monthly_trends = [
@@ -420,17 +561,15 @@ async def get_therapist_analytics(
             service_map[s_key]["service_id"] = s_id
             if is_not_cancelled:
                 service_map[s_key]["count"] += 1
+                b_share = booking_shares.get(b.id, 0.0)
                 if _single:
                     service_map[s_key]["minutes"] += (b.duration_minutes or 0) + (b.extra_minutes or 0)
-                    service_map[s_key]["revenue"] += float(b.total_amount or 0)
+                    service_map[s_key]["revenue"] += b_share
                 else:
                     service_map[s_key]["minutes"] += int(_e.get("duration_minutes") or 0) + (
                         (b.extra_minutes or 0) if _idx == 0 else 0
                     )
-                    _rev = float(_e.get("base_price") or 0)
-                    if _idx == 0:
-                        _rev += float(b.total_amount or 0) - _services_sum
-                    service_map[s_key]["revenue"] += _rev
+                    service_map[s_key]["revenue"] += b_share / max(1, len(_entries))
 
         # Branch breakdown
         br_id = str(b.branch_id) if b.branch_id else None
@@ -442,7 +581,7 @@ async def get_therapist_analytics(
         branch_map[br_key]["branch_id"] = br_id
         if is_not_cancelled:
             branch_map[br_key]["count"] += 1
-            branch_map[br_key]["revenue"] += float(b.total_amount or 0)
+            branch_map[br_key]["revenue"] += booking_shares.get(b.id, 0.0)
 
         # Time slot and day of week
         appt_start = b.appointment_start or b.appointment_date
@@ -450,7 +589,7 @@ async def get_therapist_analytics(
             # Day
             day_name = appt_start.strftime("%A")
             day_counts[day_name]["count"] += 1
-            day_counts[day_name]["revenue"] += float(b.total_amount or 0)
+            day_counts[day_name]["revenue"] += booking_shares.get(b.id, 0.0)
 
             # Slot
             hr = appt_start.hour
@@ -623,7 +762,7 @@ async def get_therapist_analytics(
             appointment_start=b.appointment_start,
             duration_minutes=b.duration_minutes or 0,
             extra_minutes=b.extra_minutes or 0,
-            total_amount=float(b.total_amount or 0),
+            total_amount=round(booking_shares.get(b.id, float(b.total_amount or 0)), 3),
             status=str(b.status or "requested"),
             payment_status=str(b.payment_status or "pending"),
             booking_type=b.booking_type,

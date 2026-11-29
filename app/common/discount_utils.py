@@ -101,10 +101,9 @@ def allocate_proportional_amounts(
     discount: Decimal,
 ) -> list[tuple[Decimal, Decimal]]:
     """
-    Proportionally allocate ``discount`` across ``amounts``.
-
-    Returns a list of ``(discounted_price, item_discount)`` tuples of the same
-    length as ``amounts``, guaranteed to satisfy:
+    Proportionally allocate ``discount`` across ``amounts`` using round figures
+    (nearest whole currency unit) and adjust any rounding difference on the
+    **first** positive item (first service) so:
       - ``sum(item_discount) == discount``
       - ``sum(discounted_price) == sum(amounts) - discount``
     """
@@ -124,19 +123,26 @@ def allocate_proportional_amounts(
         if amt <= _ZERO:
             item_discounts.append(_ZERO)
         else:
-            share = (amt * disc / total).quantize(_QUANT, rounding=ROUND_HALF_UP)
-            share = min(share, amt)
+            raw_share = amt * disc / total
+            rounded_share = raw_share.quantize(Decimal("1"), rounding=ROUND_HALF_UP).quantize(_QUANT)
+            share = min(amt, max(_ZERO, rounded_share))
             item_discounts.append(share)
 
-    # Reconcile any 0.001 KWD rounding residue on the largest positive item
-    diff = disc - sum(item_discounts, _ZERO)
+    # Reconcile any rounding difference on the FIRST positive item (first service),
+    # spilling to subsequent positive items only if clamping to [0, amt] is required.
+    diff = (disc - sum(item_discounts, _ZERO)).quantize(_QUANT, rounding=ROUND_HALF_UP)
     if diff != _ZERO:
         positive_indices = [i for i, a in enumerate(quant_amounts) if a > _ZERO]
-        if positive_indices:
-            largest_idx = max(positive_indices, key=lambda i: quant_amounts[i])
-            adjusted = item_discounts[largest_idx] + diff
-            if _ZERO <= adjusted <= quant_amounts[largest_idx]:
-                item_discounts[largest_idx] = adjusted.quantize(_QUANT, rounding=ROUND_HALF_UP)
+        for idx in positive_indices:
+            if diff == _ZERO:
+                break
+            amt = quant_amounts[idx]
+            cur = item_discounts[idx]
+            proposed = (cur + diff).quantize(_QUANT, rounding=ROUND_HALF_UP)
+            clamped = min(amt, max(_ZERO, proposed))
+            applied = (clamped - cur).quantize(_QUANT, rounding=ROUND_HALF_UP)
+            item_discounts[idx] = clamped
+            diff = (diff - applied).quantize(_QUANT, rounding=ROUND_HALF_UP)
 
     result: list[tuple[Decimal, Decimal]] = []
     for amt, d_amt in zip(quant_amounts, item_discounts):
@@ -152,13 +158,20 @@ def apply_proportional_discount_to_booking(
     sessions: list[dict[str, Any]] | None,
     extra_price: Decimal,
     discount: Decimal,
+    arrangement_price: Decimal | None = None,
+    addon_price: Decimal | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Decimal]:
     """
-    Apply ``discount`` proportionally across booking services, addons, and extra time.
+    Apply ``discount`` proportionally across booking services, addons, and extra time
+    using round figures (remainder adjusted on the first service).
 
-    Preserves ``original_base_price`` / ``original_price`` and ``discount_amount`` on
-    every item while updating ``base_price`` / ``price`` to the discounted values.
-    Also updates session-level snapshots if ``sessions`` are present.
+    For packaged services: uses ONLY the packaged price (never individual service
+    catalog prices) and divides the discount proportionally across all included
+    services and add-ons.
+
+    Preserves actual prices in ``base_price`` / ``price`` while storing
+    ``original_base_price`` / ``original_price``, ``discount_amount``, and
+    ``discounted_price`` alongside for display and invoicing.
 
     Returns ``(updated_services, updated_addons, updated_sessions, discounted_extra_price)``.
     """
@@ -167,27 +180,76 @@ def apply_proportional_discount_to_booking(
     sess_list = copy.deepcopy(sessions or [])
     ext = max(_ZERO, to_decimal(extra_price))
     disc = max(_ZERO, to_decimal(discount))
+    pkg_arr_price = max(_ZERO, to_decimal(arrangement_price)) if arrangement_price is not None else _ZERO
+    total_addon_price = max(_ZERO, to_decimal(addon_price)) if addon_price is not None else _ZERO
 
     if disc <= _ZERO:
         return svcs, adds, sess_list, ext
 
-    # Collect all positive price slots: services, then addons, then extra_price
-    amounts: list[Decimal] = []
-    for s in svcs:
-        orig = to_decimal(
-            s.get("original_base_price")
-            if s.get("original_base_price") is not None
-            else (s.get("base_price") or (s.get("service_data") or {}).get("base_price") or (s.get("service_data") or {}).get("price"))
+    # Detect packaged service booking (uses packaged price only, never individual service catalog prices)
+    is_packaged = any(
+        bool(
+            s.get("package_id")
+            or s.get("package_price")
+            or s.get("is_packaged_services")
+            or (s.get("service_data") or {}).get("package_id")
+            or (s.get("service_data") or {}).get("is_packaged_services")
         )
-        amounts.append(orig)
+        for s in svcs
+    )
 
+    # Collect positive price slots: services, then addons, then extra_price
+    amounts: list[Decimal] = []
+    if is_packaged and svcs:
+        # Resolve authoritative packaged price (never individual component catalog prices)
+        resolved_pkg_price = pkg_arr_price
+        if resolved_pkg_price <= _ZERO:
+            for s in svcs:
+                pp = to_decimal(s.get("package_price") or (s.get("service_data") or {}).get("package_price"))
+                if pp > _ZERO:
+                    resolved_pkg_price = pp
+                    break
+        if resolved_pkg_price <= _ZERO:
+            resolved_pkg_price = sum(
+                (to_decimal(s.get("original_base_price") if s.get("original_base_price") is not None else s.get("base_price")) for s in svcs),
+                _ZERO,
+            )
+        # Distribute the packaged price evenly across included services (ignoring catalog prices)
+        n_svcs = len(svcs)
+        per_svc = (resolved_pkg_price / Decimal(n_svcs)).quantize(_QUANT, rounding=ROUND_HALF_UP)
+        svc_shares = [per_svc] * n_svcs
+        rem_pkg = (resolved_pkg_price - sum(svc_shares, _ZERO)).quantize(_QUANT, rounding=ROUND_HALF_UP)
+        if rem_pkg != _ZERO:
+            svc_shares[0] = (svc_shares[0] + rem_pkg).quantize(_QUANT, rounding=ROUND_HALF_UP)
+        amounts.extend(svc_shares)
+    else:
+        for s in svcs:
+            orig = to_decimal(
+                s.get("original_base_price")
+                if s.get("original_base_price") is not None
+                else (s.get("base_price") or (s.get("service_data") or {}).get("base_price") or (s.get("service_data") or {}).get("price"))
+            )
+            amounts.append(orig)
+
+    addon_orig_list: list[Decimal] = []
     for a in adds:
         orig = to_decimal(
             a.get("original_price")
             if a.get("original_price") is not None
             else (a.get("price") or a.get("addon_price"))
         )
-        amounts.append(orig)
+        addon_orig_list.append(orig)
+
+    # If booking has paid addon_price > 0 but individual addon rows had 0 price (e.g. package addon carrier),
+    # distribute total_addon_price across the addon entries so addons get their proportional discount share.
+    if adds and sum(addon_orig_list, _ZERO) <= _ZERO and total_addon_price > _ZERO:
+        per_add = (total_addon_price / Decimal(len(adds))).quantize(_QUANT, rounding=ROUND_HALF_UP)
+        addon_orig_list = [per_add] * len(adds)
+        rem_add = (total_addon_price - sum(addon_orig_list, _ZERO)).quantize(_QUANT, rounding=ROUND_HALF_UP)
+        if rem_add != _ZERO:
+            addon_orig_list[0] = (addon_orig_list[0] + rem_add).quantize(_QUANT, rounding=ROUND_HALF_UP)
+
+    amounts.extend(addon_orig_list)
 
     has_extra = ext > _ZERO
     if has_extra:
@@ -200,18 +262,20 @@ def apply_proportional_discount_to_booking(
         orig = amounts[idx]
         net, d_amt = allocated[idx]
         idx += 1
+        # Keep actual service price in base_price / price on the booking record,
+        # while storing discount_amount and discounted_price alongside for display & invoicing.
         s["original_base_price"] = f"{orig:.3f}"
         s["original_price"] = f"{orig:.3f}"
         s["discount_amount"] = f"{d_amt:.3f}"
         s["discounted_price"] = f"{net:.3f}"
-        s["base_price"] = f"{net:.3f}"
-        s["price"] = f"{net:.3f}"
+        s["base_price"] = f"{orig:.3f}"
+        s["price"] = f"{orig:.3f}"
         if isinstance(s.get("service_data"), dict):
             s["service_data"]["original_price"] = f"{orig:.3f}"
             s["service_data"]["discount_amount"] = f"{d_amt:.3f}"
             s["service_data"]["discounted_price"] = f"{net:.3f}"
-            s["service_data"]["base_price"] = f"{net:.3f}"
-            s["service_data"]["price"] = f"{net:.3f}"
+            s["service_data"]["base_price"] = f"{orig:.3f}"
+            s["service_data"]["price"] = f"{orig:.3f}"
 
     for a in adds:
         orig = amounts[idx]
@@ -220,13 +284,13 @@ def apply_proportional_discount_to_booking(
         a["original_price"] = f"{orig:.3f}"
         a["discount_amount"] = f"{d_amt:.3f}"
         a["discounted_price"] = f"{net:.3f}"
-        a["price"] = f"{net:.3f}"
+        a["price"] = f"{orig:.3f}"
 
     discounted_extra = ext
     if has_extra:
         discounted_extra, _ = allocated[idx]
 
-    # Mirror proportional discount into multi-session snapshots (if any)
+    # Mirror proportional discount metadata into multi-session snapshots (keeping actual prices intact)
     if sess_list:
         sess_amounts: list[Decimal] = []
         sess_slots: list[tuple[str, int, int]] = []  # (kind, sess_idx, sub_idx)
@@ -286,41 +350,89 @@ def apply_proportional_discount_to_booking(
                     sub_s["original_price"] = f"{orig:.3f}"
                     sub_s["discount_amount"] = f"{d_amt:.3f}"
                     sub_s["discounted_price"] = f"{net:.3f}"
-                    sub_s["base_price"] = f"{net:.3f}"
-                    sub_s["price"] = f"{net:.3f}"
+                    sub_s["base_price"] = f"{orig:.3f}"
+                    sub_s["price"] = f"{orig:.3f}"
                 elif kind == "sess_svc":
                     sess["original_service_price"] = f"{orig:.3f}"
-                    sess["service_price"] = f"{net:.3f}"
-                    sess["base_price"] = f"{net:.3f}"
+                    sess["discounted_service_price"] = f"{net:.3f}"
+                    sess["service_discount_amount"] = f"{d_amt:.3f}"
                 elif kind == "addon":
                     add = sess["addons"][sub_i]
                     add["original_price"] = f"{orig:.3f}"
                     add["discount_amount"] = f"{d_amt:.3f}"
                     add["discounted_price"] = f"{net:.3f}"
-                    add["price"] = f"{net:.3f}"
+                    add["price"] = f"{orig:.3f}"
                 elif kind == "extra":
                     sess["original_extra_price"] = f"{orig:.3f}"
-                    sess["extra_price"] = f"{net:.3f}"
-                    sess["price_for_extra_minutes"] = f"{net:.3f}"
+                    sess["discounted_extra_price"] = f"{net:.3f}"
+                    sess["extra_discount_amount"] = f"{d_amt:.3f}"
 
-            # Recompute per-session rollups
+            # Compute discounted session totals alongside actual totals
             for sess in sess_list:
                 if not isinstance(sess, dict):
                     continue
                 if isinstance(sess.get("services"), list) and sess["services"]:
-                    svc_sum = sum(
-                        (to_decimal(x.get("base_price")) for x in sess["services"] if isinstance(x, dict)),
+                    disc_svc_sum = sum(
+                        (to_decimal(x.get("discounted_price") if x.get("discounted_price") is not None else x.get("base_price")) for x in sess["services"] if isinstance(x, dict)),
                         _ZERO,
                     )
-                    sess["service_price"] = f"{svc_sum:.3f}"
-                add_sum = sum(
-                    (to_decimal(x.get("price")) for x in (sess.get("addons") or []) if isinstance(x, dict)),
+                else:
+                    disc_svc_sum = to_decimal(sess.get("discounted_service_price") if sess.get("discounted_service_price") is not None else (sess.get("service_price") or sess.get("base_price")))
+                disc_add_sum = sum(
+                    (to_decimal(x.get("discounted_price") if x.get("discounted_price") is not None else x.get("price")) for x in (sess.get("addons") or []) if isinstance(x, dict)),
                     _ZERO,
                 )
-                ext_sum = to_decimal(sess.get("extra_price") or sess.get("price_for_extra_minutes"))
-                svc_val = to_decimal(sess.get("service_price") or sess.get("base_price"))
-                sess["addons_price"] = f"{add_sum:.3f}"
-                sess["total_price"] = f"{(svc_val + add_sum + ext_sum):.3f}"
+                disc_ext_sum = to_decimal(sess.get("discounted_extra_price") if sess.get("discounted_extra_price") is not None else (sess.get("extra_price") or sess.get("price_for_extra_minutes")))
+                sess["discounted_total_price"] = f"{(disc_svc_sum + disc_add_sum + disc_ext_sum):.3f}"
+
+            # Sync top-level svcs, adds, and discounted_extra from the authoritative session allocation
+            # so booking.services, booking.addons, and booking.sessions always match 100%.
+            flat_sess_svcs = [
+                sub_s
+                for sess in sess_list
+                if isinstance(sess, dict) and isinstance(sess.get("services"), list)
+                for sub_s in sess["services"]
+                if isinstance(sub_s, dict)
+            ]
+            if not is_packaged and len(flat_sess_svcs) == len(svcs):
+                for s_top, s_sess in zip(svcs, flat_sess_svcs):
+                    for k in ("original_base_price", "original_price", "discount_amount", "discounted_price", "base_price", "price"):
+                        if k in s_sess:
+                            s_top[k] = s_sess[k]
+                    if isinstance(s_top.get("service_data"), dict):
+                        for k in ("original_price", "discount_amount", "discounted_price", "base_price", "price"):
+                            if k in s_sess:
+                                s_top["service_data"][k] = s_sess[k]
+
+            flat_sess_adds = [
+                add
+                for sess in sess_list
+                if isinstance(sess, dict) and isinstance(sess.get("addons"), list)
+                for add in sess["addons"]
+                if isinstance(add, dict)
+            ]
+            if not is_packaged and flat_sess_adds:
+                for a_idx, a_top in enumerate(adds):
+                    if a_idx < len(flat_sess_adds):
+                        a_sess = flat_sess_adds[a_idx]
+                        for k in ("original_price", "discount_amount", "discounted_price", "price"):
+                            if k in a_sess:
+                                a_top[k] = a_sess[k]
+
+            if has_extra:
+                sess_disc_ext_total = sum(
+                    (
+                        to_decimal(sess["discounted_extra_price"])
+                        for sess in sess_list
+                        if isinstance(sess, dict) and sess.get("discounted_extra_price") is not None
+                    ),
+                    _ZERO,
+                )
+                if sess_disc_ext_total > _ZERO or any(
+                    isinstance(sess, dict) and sess.get("discounted_extra_price") is not None
+                    for sess in sess_list
+                ):
+                    discounted_extra = sess_disc_ext_total
 
     return svcs, adds, sess_list, discounted_extra
 
@@ -403,35 +515,38 @@ def apply_proportional_discount_to_voucher(
     for (kind, idx1, idx2), orig, (net, d_amt) in zip(slots, amounts, allocated):
         if kind == "svc":
             s = svcs[idx1]
+            # Keep actual pre-discount price in base_price / price on the voucher record,
+            # while storing discount_amount and discounted_price alongside for display & invoicing.
             s["original_base_price"] = f"{orig:.3f}"
             s["original_price"] = f"{orig:.3f}"
             s["discount_amount"] = f"{d_amt:.3f}"
             s["discounted_price"] = f"{net:.3f}"
-            s["base_price"] = f"{net:.3f}"
-            s["price"] = f"{net:.3f}"
+            s["base_price"] = f"{orig:.3f}"
+            s["price"] = f"{orig:.3f}"
             if isinstance(s.get("service_data"), dict):
                 s["service_data"]["original_price"] = f"{orig:.3f}"
                 s["service_data"]["discount_amount"] = f"{d_amt:.3f}"
                 s["service_data"]["discounted_price"] = f"{net:.3f}"
-                s["service_data"]["base_price"] = f"{net:.3f}"
-                s["service_data"]["price"] = f"{net:.3f}"
+                s["service_data"]["base_price"] = f"{orig:.3f}"
+                s["service_data"]["price"] = f"{orig:.3f}"
         elif kind == "nested_addon":
             a = svcs[idx1]["addons"][idx2]
             a["original_price"] = f"{orig:.3f}"
             a["discount_amount"] = f"{d_amt:.3f}"
             a["discounted_price"] = f"{net:.3f}"
-            a["price"] = f"{net:.3f}"
+            a["price"] = f"{orig:.3f}"
         elif kind == "extra":
             s = svcs[idx1]
             s["original_price_for_extra_time"] = f"{orig:.3f}"
             s["extra_time_discount_amount"] = f"{d_amt:.3f}"
-            s["price_for_extra_time"] = f"{net:.3f}"
+            s["discounted_price_for_extra_time"] = f"{net:.3f}"
+            s["price_for_extra_time"] = f"{orig:.3f}"
         elif kind == "flat_addon":
             a = adds[idx1]
             a["original_price"] = f"{orig:.3f}"
             a["discount_amount"] = f"{d_amt:.3f}"
             a["discounted_price"] = f"{net:.3f}"
-            a["price"] = f"{net:.3f}"
+            a["price"] = f"{orig:.3f}"
 
     # Rebuild flattened addons from nested addons when nested addons exist
     if has_nested_addons:

@@ -88,6 +88,7 @@ def build_session(
     extra_minutes: int = 0,
     extra_unit_minutes: Any = None,
     extra_unit_price: Any = None,
+    extra_price_override: Decimal | None = None,
     secondary_therapist_id: Any = None,
     secondary_therapist_data: dict | None = None,
     tertiary_therapist_id: Any = None,
@@ -116,7 +117,11 @@ def build_session(
     addons_duration = sum(a["duration_minutes"] for a in addon_list)
     addons_price = sum((_to_decimal(a["price"]) for a in addon_list), Decimal("0"))
     extra = max(_to_int(extra_minutes), 0)
-    extra_price = compute_extra_price(extra, extra_unit_minutes, extra_unit_price)
+    extra_price = (
+        extra_price_override
+        if (extra > 0 and extra_price_override is not None)
+        else compute_extra_price(extra, extra_unit_minutes, extra_unit_price)
+    )
     total_duration = services_duration + addons_duration + extra
     start_local = to_local_tz(start)
     end_local = start_local + timedelta(minutes=total_duration)

@@ -33,7 +33,11 @@ def _unwrap(raw: Any) -> dict[str, Any]:
 
 
 async def resolve_package_context(
-    ushauth: Any, items: list[Any], *, allow_component_swap: bool = False
+    ushauth: Any,
+    items: list[Any],
+    *,
+    allow_component_swap: bool = False,
+    is_home_service: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Validate package coverage across all session items; return per-package pricing context."""
     wanted: dict[str, list[tuple[int, int, str]]] = {}
@@ -70,9 +74,12 @@ async def resolve_package_context(
                 "services exactly once."
             )
         carrier = min((r[0], r[1]) for r in refs)
+        raw_home_price = pkg.get("home_service_price") if is_home_service else None
+        home_price_dec = _to_decimal(raw_home_price)
+        pkg_price = home_price_dec if (is_home_service and home_price_dec > 0) else _to_decimal(pkg.get("base_price"))
         ctx[pid] = {
             "name": pkg.get("name") or "",
-            "price": _to_decimal(pkg.get("base_price")),
+            "price": pkg_price,
             "carrier": carrier,
             "durations": {str(c.get("id")): c.get("duration_minutes") for c in included},
         }

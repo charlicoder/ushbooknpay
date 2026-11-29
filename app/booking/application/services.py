@@ -1520,6 +1520,15 @@ class BookingService:
                 except Exception as exc:
                     logger.warning("sync_booking_payment_status_failed", error=str(exc))
 
+            if status in (BookingStatus.COMPLETED, "completed"):
+                from app.booking.domain.therapist_ledger import build_completed_therapist_services
+
+                if not getattr(booking, "completed_at", None):
+                    booking.completed_at = utcnow()
+                booking.completed_therapist_services = build_completed_therapist_services(
+                    booking, completed_at=booking.completed_at
+                )
+
             await self._repo.update(booking)
             await self._record_status_change(
                 booking,
@@ -1562,19 +1571,32 @@ class BookingService:
                 try:
                     ushauth = self._get_ushauth_client()
                     if ushauth is not None:
-                        cache_ps = (
-                            "refunded"
-                            if str(booking.payment_status).lower() in ("refunded", "success", "paid")
-                            else "cancelled"
-                        )
-                        await ushauth.update_appointment_cache_status_by_booking_id(
-                            booking_id=str(booking.id),
-                            new_status="cancelled",
-                            payment_status=cache_ps,
-                        )
+                        try:
+                            await ushauth.delete_appointment_cache_by_booking_id(
+                                booking_id=str(booking.id),
+                            )
+                        except Exception:
+                            cache_ps = (
+                                "refunded"
+                                if str(booking.payment_status).lower() == "refunded"
+                                else "cancelled"
+                            )
+                            await ushauth.update_appointment_cache_status_by_booking_id(
+                                booking_id=str(booking.id),
+                                new_status="cancelled",
+                                payment_status=cache_ps,
+                            )
                 except Exception as exc:
                     logger.warning("sync_appointment_cache_on_status_cancel_failed", error=str(exc))
         else:
+            if str(getattr(booking, "status", "") or "").lower() == BookingStatus.COMPLETED.value:
+                from app.booking.domain.therapist_ledger import build_completed_therapist_services
+
+                if not getattr(booking, "completed_at", None):
+                    booking.completed_at = utcnow()
+                booking.completed_therapist_services = build_completed_therapist_services(
+                    booking, completed_at=booking.completed_at
+                )
             await self._repo.update(booking)
             try:
                 current_status = BookingStatus(booking.status)
@@ -1786,6 +1808,15 @@ class BookingService:
                     _Hold.appointment_start == s_start,
                 )
                 .values(therapist_id=therapist_id)
+            )
+
+        if str(getattr(booking, "status", "") or "").lower() == BookingStatus.COMPLETED.value:
+            from app.booking.domain.therapist_ledger import build_completed_therapist_services
+
+            if not getattr(booking, "completed_at", None):
+                booking.completed_at = utcnow()
+            booking.completed_therapist_services = build_completed_therapist_services(
+                booking, completed_at=booking.completed_at
             )
 
         await self._repo.update(booking)
