@@ -471,6 +471,7 @@ class USHAuthClient:
         service_id: str | None = None,
         exclude_booking_id: str | None = None,
         allow_single_therapist: bool = False,
+        skip_room_check: bool = False,
     ) -> dict[str, Any]:
         """
         Check appointment availability in ushauth microservice.
@@ -514,6 +515,8 @@ class USHAuthClient:
             payload["service_id"] = str(service_id)
         if exclude_booking_id:
             payload["exclude_booking_id"] = str(exclude_booking_id)
+        if skip_room_check:
+            payload["skip_room_check"] = True
 
         return await self._post("/api/v1/check-appointment-availability/", json_data=payload)
 

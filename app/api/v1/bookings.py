@@ -22,7 +22,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 
 from app.api.deps import AppSettings, BookingServiceDep, CurrentUser, DBSession, OptionalUser, RequireAppToken, USHAuthDep
@@ -1954,6 +1954,175 @@ async def list_my_bookings(
     return JSONResponse(content=paginated.model_dump(mode="json"))
 
 
+class BatchUpdateBookingStatusRequest(BaseModel):
+    booking_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=200)
+    status: str = Field(..., description="Target booking status")
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class BatchDeleteBookingsRequest(BaseModel):
+    booking_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=200)
+
+
+@router.post(
+    "/batch-status/",
+    summary="Batch update booking status (silent — no customer SMS/messages)",
+    response_class=JSONResponse,
+)
+async def batch_update_booking_status(
+    body: BatchUpdateBookingStatusRequest,
+    current_user: CurrentUser,
+    session: DBSession,
+    ushauth: USHAuthDep,
+) -> JSONResponse:
+    """
+    Silently update the status of multiple bookings in one call.
+    Never dispatches any SQS, SMS, WhatsApp, or email notifications to customers.
+    """
+    if _is_pure_therapist_user(current_user) or str(getattr(current_user, "user_type", "") or "").lower() in ("customer", "client", "user"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "PERMISSION_DENIED", "message": "Only staff/admin users may batch update bookings."},
+        )
+
+    raw_status = str(body.status or "").strip().lower()
+    try:
+        target_status = BookingStatus(raw_status)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid booking status '{body.status}'.",
+        )
+
+    from app.booking.domain.therapist_ledger import build_completed_therapist_services
+    from app.booking.infrastructure.models import Booking, BookingStatusHistory
+    from app.common.utils import utcnow
+
+    now = utcnow()
+    unique_ids_list = list(dict.fromkeys(body.booking_ids))
+    res = await session.execute(select(Booking).where(Booking.id.in_(unique_ids_list)))
+    found_map = {b.id: b for b in res.scalars().all()}
+
+    actor_data = {
+        "id": current_user.sub,
+        "first_name": current_user.first_name or "",
+        "last_name": current_user.last_name or "",
+        "role": getattr(current_user, "role", None),
+        "user_type": getattr(current_user, "user_type", None),
+    }
+
+    updated_ids: list[str] = []
+    failed_ids: list[str] = []
+
+    for bid in unique_ids_list:
+        booking = found_map.get(bid)
+        if booking is None:
+            failed_ids.append(str(bid))
+            continue
+
+        old_status = str(booking.status or "")
+        booking.status = target_status.value
+        booking.updated_at = now
+
+        if target_status == BookingStatus.COMPLETED:
+            if not getattr(booking, "completed_at", None):
+                booking.completed_at = now
+            booking.completed_therapist_services = build_completed_therapist_services(
+                booking, completed_at=booking.completed_at
+            )
+        elif target_status == BookingStatus.CANCELLED:
+            if not getattr(booking, "cancelled_at", None):
+                booking.cancelled_at = now
+
+        session.add(
+            BookingStatusHistory(
+                booking_id=booking.id,
+                old_status=old_status or None,
+                new_status=target_status.value,
+                change_by_user=str(current_user.sub),
+                change_by_user_data=actor_data,
+                source="batch_silent",
+                reason=body.reason or "Silent batch status update from Booking List",
+            )
+        )
+        updated_ids.append(str(bid))
+
+    await session.commit()
+
+    # Best-effort release appointment cache slots when cancelled or parked (no customer messages)
+    if target_status in (BookingStatus.CANCELLED, BookingStatus.PARKED):
+        for bid_str in updated_ids:
+            try:
+                await ushauth.delete_appointment_cache_by_booking_id(booking_id=bid_str)
+            except Exception as exc:
+                logger.warning("batch_status_cache_release_failed", booking_id=bid_str, error=str(exc))
+
+    return JSONResponse(
+        content={
+            "success": True,
+            "status": target_status.value,
+            "updated_count": len(updated_ids),
+            "updated_ids": updated_ids,
+            "failed_ids": failed_ids,
+        }
+    )
+
+
+@router.post(
+    "/batch-delete/",
+    summary="Batch delete booking records (silent — no customer SMS/messages)",
+    response_class=JSONResponse,
+)
+async def batch_delete_bookings(
+    body: BatchDeleteBookingsRequest,
+    current_user: CurrentUser,
+    session: DBSession,
+    ushauth: USHAuthDep,
+) -> JSONResponse:
+    """
+    Silently delete multiple booking records in one call.
+    Releases ushauth appointment cache slots and deletes rows from DB.
+    Never dispatches any SQS, SMS, WhatsApp, or email notifications to customers.
+    """
+    if _is_pure_therapist_user(current_user) or str(getattr(current_user, "user_type", "") or "").lower() in ("customer", "client", "user"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "PERMISSION_DENIED", "message": "Only staff/admin users may batch delete bookings."},
+        )
+
+    from app.booking.infrastructure.models import Booking
+
+    unique_ids_list = list(dict.fromkeys(body.booking_ids))
+    res = await session.execute(select(Booking).where(Booking.id.in_(unique_ids_list)))
+    found_bookings = list(res.scalars().all())
+    found_ids = {b.id for b in found_bookings}
+
+    deleted_ids: list[str] = []
+    failed_ids: list[str] = [str(bid) for bid in unique_ids_list if bid not in found_ids]
+
+    for booking in found_bookings:
+        deleted_ids.append(str(booking.id))
+        await session.delete(booking)
+
+    await session.commit()
+
+    # Best-effort release appointment cache slots in ushauth (no customer messages)
+    for bid_str in deleted_ids:
+        try:
+            await ushauth.delete_appointment_cache_by_booking_id(booking_id=bid_str)
+        except Exception as exc:
+            logger.warning("batch_delete_cache_release_failed", booking_id=bid_str, error=str(exc))
+
+    return JSONResponse(
+        content={
+            "success": True,
+            "deleted_count": len(deleted_ids),
+            "deleted_ids": deleted_ids,
+            "failed_ids": failed_ids,
+        }
+    )
+
+
 @router.get(
     "/{booking_id}/",
     summary="Get booking detail",
@@ -2205,6 +2374,7 @@ async def update_booking(
                 branch_id=str(body.branch_id) if body.branch_id else str(getattr(booking, "branch_id", "") or ""),
                 exclude_booking_id=str(booking_id),
                 is_home_service=(str(getattr(booking, "booking_type", "") or "").lower() in ("home_service", "home")),
+                existing_sessions=get_booking_sessions(booking),
             )
             if was_parked:
                 # Parked bookings hold no slot. Only a real change of the session start times
@@ -2219,7 +2389,12 @@ async def update_booking(
                 if parked_time_changed:
                     _upd_session_plan = await plan_sessions(ushauth, body.sessions, check_availability=True, **_plan_kwargs)
             else:
-                _upd_session_plan = await plan_sessions(ushauth, body.sessions, check_availability=True, **_plan_kwargs)
+                _upd_session_plan = await plan_sessions(
+                    ushauth,
+                    body.sessions,
+                    check_availability=not is_completed,
+                    **_plan_kwargs,
+                )
         except SessionValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

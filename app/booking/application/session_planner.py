@@ -285,6 +285,7 @@ async def _check_session_availability(
     appointment_date: str,
     branch_id: str | None,
     exclude_booking_id: str | None,
+    skip_room_check: bool = False,
 ) -> None:
     """Raise SessionAvailabilityError if the session's room / therapist(s) are not free."""
     arr_id = session.get("service_arrangement_id")
@@ -327,8 +328,14 @@ async def _check_session_availability(
         service_id=(session.get("service_ids") or [None])[0],
         exclude_booking_id=exclude_booking_id,
         allow_single_therapist=required > 1 and not session.get("secondary_therapist_id"),
+        skip_room_check=skip_room_check,
     )
     if res.get("available") != "yes":
+        if skip_room_check:
+            raise SessionAvailabilityError(
+                f"Session {int(session.get('position', 0)) + 1}: the selected therapist is not "
+                f"available at {start.strftime('%H:%M')}."
+            )
         raise SessionAvailabilityError(
             f"Session {int(session.get('position', 0)) + 1}: the selected room or therapist is not "
             f"available at {start.strftime('%H:%M')}."
@@ -357,6 +364,8 @@ async def plan_sessions(
     is_home_service: bool = False,
     preserve_client_prices: bool = False,
     package_price_override: Decimal | None = None,
+    skip_room_check: bool = False,
+    existing_sessions: list[dict[str, Any]] | None = None,
 ) -> SessionPlan:
     """
     Build + validate the stored sessions for a request.
@@ -400,6 +409,35 @@ async def plan_sessions(
         raise SessionValidationError(f"Session times must be on the booking date ({day}).")
 
     if check_availability:
+        # When editing an existing booking, if a session keeps the same time window
+        # and arrangement (i.e. only the therapist is changing), it already has a room
+        # reserved — skip room capacity check and verify only therapist availability.
+        existing_by_id: dict[str, dict[str, Any]] = {}
+        existing_list = existing_sessions or []
+        for es in existing_list:
+            if isinstance(es, dict) and es.get("session_id"):
+                existing_by_id[str(es["session_id"])] = es
+
+        def _session_keeps_reserved_room(sess: dict[str, Any], idx: int) -> bool:
+            if skip_room_check:
+                return True
+            if not existing_list:
+                return False
+            prev = existing_by_id.get(str(sess.get("session_id") or "")) or (
+                existing_list[idx] if idx < len(existing_list) else None
+            )
+            if not isinstance(prev, dict):
+                return False
+            prev_start, prev_end = session_window(prev)
+            cur_start, cur_end = session_window(sess)
+            if prev_start is None or cur_start is None:
+                return False
+            if prev_start != cur_start or prev_end != cur_end:
+                return False
+            prev_arr = str(prev.get("service_arrangement_id") or "")
+            cur_arr = str(sess.get("service_arrangement_id") or "")
+            return bool(cur_arr) and prev_arr == cur_arr
+
         # Sessions never overlap, so their checks are independent → run concurrently.
         await asyncio.gather(
             *(
@@ -409,8 +447,9 @@ async def plan_sessions(
                     appointment_date=day,
                     branch_id=branch_id,
                     exclude_booking_id=exclude_booking_id,
+                    skip_room_check=_session_keeps_reserved_room(s, idx),
                 )
-                for s in sessions
+                for idx, s in enumerate(sessions)
             )
         )
 
