@@ -789,6 +789,15 @@ class BookingService:
         booking_date = to_local_tz(appointment_start).date()
         booking.booking_number = await self._repo.generate_booking_number(for_date=booking_date)
 
+        if str(getattr(booking, "status", "") or "").lower() == BookingStatus.COMPLETED.value:
+            from app.booking.domain.therapist_ledger import build_completed_therapist_services
+
+            if not getattr(booking, "completed_at", None):
+                booking.completed_at = utcnow()
+            booking.completed_therapist_services = build_completed_therapist_services(
+                booking, completed_at=booking.completed_at
+            )
+
         booking = await self._repo.create(booking)
 
         # ── Course redemption: reserve one session in the same transaction ──

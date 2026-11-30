@@ -1060,16 +1060,39 @@ async def create_booking(
         validate_discount,
     )
     from app.core.config import get_settings as _get_book_settings
+    from app.voucher.domain.booking_pricing import apply_voucher_pricing_to_booking
+    from app.voucher.infrastructure.repository import GiftVoucherRepository
+
+    voucher_record = None
+    if not is_course_redemption and not is_loyalty_booking and body.voucher_id is not None:
+        try:
+            voucher_record = await GiftVoucherRepository(booking_service._session).get_by_id(body.voucher_id)
+        except Exception as exc:
+            logger.warning("voucher_lookup_for_booking_pricing_failed", voucher_id=str(body.voucher_id), error=str(exc))
 
     raw_discount_requested_by = (
         body.discount_requested_by
         or (body.pricing_details.get("discount_requested_by") if body.pricing_details else None)
         or (body.pricing_details.get("discountRequestedBy") if body.pricing_details else None)
         or (body.voucher_data.get("discount_requested_by") if isinstance(body.voucher_data, dict) else None)
+        or (getattr(voucher_record, "discount_requested_by", None) if voucher_record is not None else None)
     )
     validated_discount_requested_by: str | None = None
 
-    if _session_plan is not None:
+    if voucher_record is not None:
+        # Placeholder pricing; authoritative prices are applied from the GiftVoucher record below.
+        curr = body.currency or getattr(voucher_record, "currency", None) or "KWD"
+        pricing = PricingBreakdown(
+            arrangement_price=Decimal("0.000"),
+            price_for_extra_minutes=Decimal("0.000"),
+            addon_price=Decimal("0.000"),
+            discount=Decimal("0.000"),
+            tax=Decimal("0.000"),
+            fees=Decimal("0.000"),
+            total=Decimal("0.000"),
+            currency=curr,
+        )
+    elif _session_plan is not None:
         # Multi-session: server computes prices from session planner (source of truth)
         _svcs_price, _add_price_dec, _ext_price_dec = totals_as_decimals(_session_plan)
         _subtotal_dec = _svcs_price + _add_price_dec + _ext_price_dec
@@ -1267,9 +1290,35 @@ async def create_booking(
                     "price": str(getattr(a, "price", "0")),
                 })
 
-    # Apply proportional discount across included services, addons, and sessions
+    # Apply authoritative voucher pricing (from GiftVoucher DB record) OR proportional discount
     sessions_for_booking = _session_plan.sessions if _session_plan is not None else None
-    if not is_course_redemption and not is_loyalty_booking and pricing.discount > Decimal("0.000"):
+    voucher_pricing_applied = False
+    if voucher_record is not None and not is_course_redemption and not is_loyalty_booking:
+        vp = apply_voucher_pricing_to_booking(
+            voucher=voucher_record,
+            sessions=sessions_for_booking,
+            service_entries=service_entries,
+            addon_records=addon_records,
+            extra_minutes=int(body.extra_minutes or 0),
+        )
+        sessions_for_booking = vp.sessions
+        service_entries = vp.service_entries
+        addon_records = vp.addon_records
+        _svcs_price = vp.arrangement_price
+        fallback_base = vp.arrangement_price
+        validated_discount_requested_by = vp.discount_requested_by or raw_discount_requested_by
+        pricing = PricingBreakdown(
+            arrangement_price=vp.arrangement_price,
+            price_for_extra_minutes=vp.price_for_extra_minutes,
+            addon_price=vp.addon_price,
+            discount=vp.discount,
+            tax=Decimal("0.000"),
+            fees=Decimal("0.000"),
+            total=vp.total,
+            currency=pricing.currency,
+        )
+        voucher_pricing_applied = True
+    elif not is_course_redemption and not is_loyalty_booking and pricing.discount > Decimal("0.000"):
         service_entries, addon_records, _disc_sessions, _ = apply_proportional_discount_to_booking(
             service_entries=service_entries,
             addons=addon_records,
@@ -1445,9 +1494,12 @@ async def create_booking(
         merged_payment_data["discount"] = str(pricing.discount)
         if validated_discount_requested_by:
             merged_payment_data["discount_requested_by"] = validated_discount_requested_by
-        merged_payment_data["subtotal"] = str(
-            (pricing.arrangement_price + pricing.addon_price + pricing.price_for_extra_minutes + pricing.fees).quantize(Decimal("0.001"))
+        _pre_disc_subtotal = (
+            (pricing.total + pricing.discount).quantize(Decimal("0.001"))
+            if voucher_pricing_applied
+            else (pricing.arrangement_price + pricing.addon_price + pricing.price_for_extra_minutes + pricing.fees).quantize(Decimal("0.001"))
         )
+        merged_payment_data["subtotal"] = str(_pre_disc_subtotal)
     if not is_loyalty_booking:
         if resolved_payment_number:
             merged_payment_data["payment_number"] = resolved_payment_number
@@ -2179,6 +2231,26 @@ async def update_booking(
                 detail=str(exc),
             )
         new_service_entries = _upd_session_plan.service_entries
+        _upd_voucher_id = body.voucher_id or getattr(booking, "voucher_id", None)
+        if _upd_voucher_id is not None:
+            try:
+                from app.voucher.domain.booking_pricing import apply_voucher_pricing_to_booking
+                from app.voucher.infrastructure.repository import GiftVoucherRepository
+
+                _upd_voucher = await GiftVoucherRepository(booking_service._session).get_by_id(_upd_voucher_id)
+                if _upd_voucher is not None:
+                    _upd_vp = apply_voucher_pricing_to_booking(
+                        voucher=_upd_voucher,
+                        sessions=_upd_session_plan.sessions,
+                        service_entries=new_service_entries,
+                        addon_records=list(getattr(booking, "addons", None) or []),
+                        extra_minutes=int(body.extra_minutes or getattr(booking, "extra_minutes", 0) or 0),
+                    )
+                    if _upd_vp.sessions is not None:
+                        _upd_session_plan.sessions = _upd_vp.sessions
+                    new_service_entries = _upd_vp.service_entries
+            except Exception as exc:
+                logger.warning("voucher_pricing_reapply_on_update_failed", booking_id=str(booking_id), error=str(exc))
 
     target_start = to_local_tz(body.appointment_start)
     if _upd_session_plan is not None:

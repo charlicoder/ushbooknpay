@@ -340,16 +340,16 @@ def build_completed_therapist_services(
         sess_svcs = [sv for sv in (sess.get("services") or []) if isinstance(sv, dict)]
         sess_adds = [a for a in (sess.get("addons") or []) if isinstance(a, dict)]
         sv_sum = sum(
-            (_dec(sv.get("discounted_price") if sv.get("discounted_price") is not None else sv.get("base_price")) for sv in sess_svcs),
+            (_dec(sv.get("discounted_price") if sv.get("discounted_price") not in (None, "") else sv.get("base_price")) for sv in sess_svcs),
             _ZERO,
         )
         ad_sum = sum(
-            (_dec(a.get("discounted_price") if a.get("discounted_price") is not None else a.get("price")) for a in sess_adds),
+            (_dec(a.get("discounted_price") if a.get("discounted_price") not in (None, "") else a.get("price")) for a in sess_adds),
             _ZERO,
         )
         ex_sum = _dec(
             sess.get("discounted_extra_price")
-            if sess.get("discounted_extra_price") is not None
+            if sess.get("discounted_extra_price") not in (None, "")
             else sess.get("price_for_extra_minutes")
         )
         st = sv_sum + ad_sum + ex_sum
@@ -368,7 +368,7 @@ def build_completed_therapist_services(
         sess_extra_mins = _int(sess.get("extra_minutes"))
         sess_extra_price_raw = _dec(
             sess.get("discounted_extra_price")
-            if sess.get("discounted_extra_price") is not None
+            if sess.get("discounted_extra_price") not in (None, "")
             else sess.get("price_for_extra_minutes")
         )
         sess_dur = _int(sess.get("total_session_duration")) or (
@@ -385,7 +385,7 @@ def build_completed_therapist_services(
             for sv in sess_svcs_raw:
                 sv_sd = sv.get("service_data") if isinstance(sv.get("service_data"), dict) else {}
                 sv_name = str(sv_sd.get("name") or sv.get("service_name") or sv.get("name") or "Service").strip()
-                raw_p = _dec(sv.get("discounted_price") if sv.get("discounted_price") is not None else sv.get("base_price"))
+                raw_p = _dec(sv.get("discounted_price") if sv.get("discounted_price") not in (None, "") else sv.get("base_price"))
                 p_share = (raw_p * scale / th_divisor).quantize(_QUANT, rounding=ROUND_HALF_UP)
                 svc_price_sum += p_share
                 svc_items.append({
@@ -398,7 +398,7 @@ def build_completed_therapist_services(
             addon_items = []
             addon_price_sum = _ZERO
             for a in sess_addons_raw:
-                raw_ap = _dec(a.get("discounted_price") if a.get("discounted_price") is not None else a.get("price"))
+                raw_ap = _dec(a.get("discounted_price") if a.get("discounted_price") not in (None, "") else a.get("price"))
                 ap_share = (raw_ap * scale / th_divisor).quantize(_QUANT, rounding=ROUND_HALF_UP)
                 addon_price_sum += ap_share
                 addon_items.append({

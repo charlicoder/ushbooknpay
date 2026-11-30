@@ -235,11 +235,11 @@ class GiftVoucherService:
                 addons = _mirror["addons"] or addons
                 extra_time = _mirror["extra_time"]
                 price_for_extra_time = _mirror["price_for_extra_time"]
-        elif services and service_entries:
+        elif service_entries:
             _mirror = mirror_legacy_fields(service_entries)
-            service_id = _mirror["service_id"]
-            service_data = _mirror["service_data"]
-            addons = _mirror["addons"]
+            service_id = _mirror["service_id"] or service_id
+            service_data = _mirror["service_data"] or service_data
+            addons = _mirror["addons"] or addons
             extra_time = _mirror["extra_time"]
             price_for_extra_time = _mirror["price_for_extra_time"]
         _computed_duration = services_duration(service_entries)

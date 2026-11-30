@@ -32,10 +32,12 @@ single-entry list built from the legacy columns, so every consumer can rely on
 from __future__ import annotations
 
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 MAX_VOUCHER_SERVICES = 10
+_QUANT = Decimal("0.001")
+_ZERO = Decimal("0.000")
 
 
 def _to_int(value: Any) -> int:
@@ -43,6 +45,19 @@ def _to_int(value: Any) -> int:
         return int(float(value))
     except (TypeError, ValueError):
         return 0
+
+
+def _to_dec(value: Any) -> Decimal | None:
+    if value in (None, ""):
+        return None
+    try:
+        return Decimal(str(value)).quantize(_QUANT, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _money_str(value: Decimal) -> str:
+    return f"{value.quantize(_QUANT, rounding=ROUND_HALF_UP):.3f}"
 
 
 def _addon_duration(addon: dict[str, Any]) -> int:
@@ -57,6 +72,18 @@ def normalise_addon(addon: Any) -> dict[str, Any] | None:
     if aid is not None:
         out["addon_id"] = str(aid)
     out["duration_minutes"] = _addon_duration(out)
+    orig_dec = _to_dec(out.get("original_price"))
+    disc_dec = _to_dec(out.get("discounted_price"))
+    price_dec = _to_dec(out.get("price") if out.get("price") not in (None, "") else out.get("addon_price"))
+    eff_orig = orig_dec if orig_dec is not None else (price_dec if price_dec is not None else _ZERO)
+    eff_disc = disc_dec if disc_dec is not None else (price_dec if price_dec is not None else eff_orig)
+    disc_amt = _to_dec(out.get("discount_amount"))
+    if disc_amt is None:
+        disc_amt = max(_ZERO, (eff_orig - eff_disc).quantize(_QUANT, rounding=ROUND_HALF_UP))
+    out["original_price"] = _money_str(eff_orig)
+    out["discounted_price"] = _money_str(eff_disc)
+    out["discount_amount"] = _money_str(disc_amt)
+    out["price"] = _money_str(eff_disc)
     return out
 
 
@@ -81,31 +108,75 @@ def normalise_service_entry(raw: Any, position: int) -> dict[str, Any] | None:
         if raw.get("service_id") and not data.get("id"):
             data["id"] = raw["service_id"]
     service_data_dict = dict(data or {})
-    # Synchronize base_price and price across service_data and entry
-    base_price_val = (
-        service_data_dict.get("base_price")
+    # Synchronize original_price, discounted_price, discount_amount, base_price and price
+    raw_orig_price = (
+        raw.get("original_base_price")
+        or raw.get("original_price")
+        or service_data_dict.get("original_base_price")
+        or service_data_dict.get("original_price")
+        or service_data_dict.get("base_price")
         or service_data_dict.get("price")
         or raw.get("base_price")
         or raw.get("price")
         or (raw.get("service_arrangement_data") or {}).get("effective_price")
         or (raw.get("service_arrangement_data") or {}).get("price")
     )
-    if base_price_val is not None:
-        if "base_price" not in service_data_dict:
-            service_data_dict["base_price"] = str(base_price_val)
-        if "price" not in service_data_dict:
-            service_data_dict["price"] = str(base_price_val)
+    raw_disc_price = raw.get("discounted_price") if raw.get("discounted_price") not in (None, "") else service_data_dict.get("discounted_price")
+    orig_dec = _to_dec(raw_orig_price)
+    disc_dec = _to_dec(raw_disc_price)
+    if orig_dec is not None or disc_dec is not None:
+        eff_orig = orig_dec if orig_dec is not None else disc_dec
+        assert eff_orig is not None
+        eff_disc = disc_dec if disc_dec is not None else eff_orig
+        disc_amt = _to_dec(raw.get("discount_amount") if raw.get("discount_amount") not in (None, "") else service_data_dict.get("discount_amount"))
+        if disc_amt is None:
+            disc_amt = max(_ZERO, (eff_orig - eff_disc).quantize(_QUANT, rounding=ROUND_HALF_UP))
+        service_data_dict["original_price"] = _money_str(eff_orig)
+        service_data_dict["original_base_price"] = _money_str(eff_orig)
+        service_data_dict["discounted_price"] = _money_str(eff_disc)
+        service_data_dict["discount_amount"] = _money_str(disc_amt)
+        service_data_dict["base_price"] = _money_str(eff_disc)
+        service_data_dict["price"] = _money_str(eff_disc)
+    else:
+        eff_orig = None
+        eff_disc = None
+        disc_amt = None
+
+    extra_mins = max(_to_int(raw.get("extra_time")), 0)
+    raw_orig_ext = (
+        raw.get("original_price_for_extra_time")
+        if raw.get("original_price_for_extra_time") not in (None, "")
+        else raw.get("price_for_extra_time")
+    )
+    raw_disc_ext = raw.get("discounted_price_for_extra_time")
+    orig_ext_dec = _to_dec(raw_orig_ext)
+    disc_ext_dec = _to_dec(raw_disc_ext)
+    if orig_ext_dec is not None or disc_ext_dec is not None:
+        eff_orig_ext = orig_ext_dec if orig_ext_dec is not None else disc_ext_dec
+        assert eff_orig_ext is not None
+        eff_disc_ext = disc_ext_dec if disc_ext_dec is not None else eff_orig_ext
+        ext_disc_amt = _to_dec(raw.get("extra_time_discount_amount"))
+        if ext_disc_amt is None:
+            ext_disc_amt = max(_ZERO, (eff_orig_ext - eff_disc_ext).quantize(_QUANT, rounding=ROUND_HALF_UP))
+        price_ext_str: str | None = _money_str(eff_disc_ext)
+    else:
+        eff_orig_ext = None
+        eff_disc_ext = None
+        ext_disc_amt = None
+        price_ext_str = None
 
     entry: dict[str, Any] = {
         "service_id": None,
         "service_data": service_data_dict,
         "addons": [a for a in (normalise_addon(x) for x in (raw.get("addons") or [])) if a],
-        "extra_time": max(_to_int(raw.get("extra_time")), 0),
-        "price_for_extra_time": (
-            str(raw["price_for_extra_time"]) if raw.get("price_for_extra_time") not in (None, "") else None
-        ),
+        "extra_time": extra_mins,
+        "price_for_extra_time": price_ext_str,
         "position": position,
     }
+    if eff_orig_ext is not None and eff_disc_ext is not None and ext_disc_amt is not None:
+        entry["original_price_for_extra_time"] = _money_str(eff_orig_ext)
+        entry["discounted_price_for_extra_time"] = _money_str(eff_disc_ext)
+        entry["extra_time_discount_amount"] = _money_str(ext_disc_amt)
     if raw.get("service_arrangement_id"):
         entry["service_arrangement_id"] = str(raw["service_arrangement_id"])
     if raw.get("service_arrangement_data"):
@@ -114,9 +185,16 @@ def normalise_service_entry(raw: Any, position: int) -> dict[str, Any] | None:
         entry["branch_id"] = str(raw["branch_id"])
     if raw.get("branch_data"):
         entry["branch_data"] = raw["branch_data"]
-    if base_price_val is not None:
-        entry["base_price"] = str(base_price_val)
-        entry["price"] = str(base_price_val)
+    for pkg_key in ("is_packaged_services", "package_id", "package_name", "package_price", "included_services"):
+        if raw.get(pkg_key) is not None:
+            entry[pkg_key] = raw[pkg_key]
+    if eff_orig is not None and eff_disc is not None and disc_amt is not None:
+        entry["original_base_price"] = _money_str(eff_orig)
+        entry["original_price"] = _money_str(eff_orig)
+        entry["discounted_price"] = _money_str(eff_disc)
+        entry["discount_amount"] = _money_str(disc_amt)
+        entry["base_price"] = _money_str(eff_disc)
+        entry["price"] = _money_str(eff_disc)
     entry["service_id"] = _service_id_str({**raw, "service_data": entry["service_data"]})
     if entry["service_id"] is None and not entry["service_data"]:
         return None

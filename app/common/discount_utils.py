@@ -515,38 +515,43 @@ def apply_proportional_discount_to_voucher(
     for (kind, idx1, idx2), orig, (net, d_amt) in zip(slots, amounts, allocated):
         if kind == "svc":
             s = svcs[idx1]
-            # Keep actual pre-discount price in base_price / price on the voucher record,
-            # while storing discount_amount and discounted_price alongside for display & invoicing.
+            # Store calculated discounted price as the active base_price / price on the voucher record,
+            # while preserving original_base_price / original_price and discount_amount for audit & reports.
             s["original_base_price"] = f"{orig:.3f}"
             s["original_price"] = f"{orig:.3f}"
             s["discount_amount"] = f"{d_amt:.3f}"
             s["discounted_price"] = f"{net:.3f}"
-            s["base_price"] = f"{orig:.3f}"
-            s["price"] = f"{orig:.3f}"
+            s["base_price"] = f"{net:.3f}"
+            s["price"] = f"{net:.3f}"
             if isinstance(s.get("service_data"), dict):
                 s["service_data"]["original_price"] = f"{orig:.3f}"
+                s["service_data"]["original_base_price"] = f"{orig:.3f}"
                 s["service_data"]["discount_amount"] = f"{d_amt:.3f}"
                 s["service_data"]["discounted_price"] = f"{net:.3f}"
-                s["service_data"]["base_price"] = f"{orig:.3f}"
-                s["service_data"]["price"] = f"{orig:.3f}"
+                s["service_data"]["base_price"] = f"{net:.3f}"
+                s["service_data"]["price"] = f"{net:.3f}"
+            if isinstance(s.get("service_arrangement_data"), dict):
+                s["service_arrangement_data"]["original_price"] = f"{orig:.3f}"
+                s["service_arrangement_data"]["discounted_price"] = f"{net:.3f}"
+                s["service_arrangement_data"]["effective_price"] = f"{net:.3f}"
         elif kind == "nested_addon":
             a = svcs[idx1]["addons"][idx2]
             a["original_price"] = f"{orig:.3f}"
             a["discount_amount"] = f"{d_amt:.3f}"
             a["discounted_price"] = f"{net:.3f}"
-            a["price"] = f"{orig:.3f}"
+            a["price"] = f"{net:.3f}"
         elif kind == "extra":
             s = svcs[idx1]
             s["original_price_for_extra_time"] = f"{orig:.3f}"
             s["extra_time_discount_amount"] = f"{d_amt:.3f}"
             s["discounted_price_for_extra_time"] = f"{net:.3f}"
-            s["price_for_extra_time"] = f"{orig:.3f}"
+            s["price_for_extra_time"] = f"{net:.3f}"
         elif kind == "flat_addon":
             a = adds[idx1]
             a["original_price"] = f"{orig:.3f}"
             a["discount_amount"] = f"{d_amt:.3f}"
             a["discounted_price"] = f"{net:.3f}"
-            a["price"] = f"{orig:.3f}"
+            a["price"] = f"{net:.3f}"
 
     # Rebuild flattened addons from nested addons when nested addons exist
     if has_nested_addons:
