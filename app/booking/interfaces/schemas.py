@@ -96,6 +96,21 @@ class BookingServiceItem(BaseModel):
 
     model_config = {"populate_by_name": True, "extra": "ignore"}
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_duration(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            existing = data.get("base_duration")
+            if existing is None:
+                existing = data.get("baseDuration")
+            if existing is None:
+                for key in ("duration_minutes", "durationMinutes", "duration"):
+                    val = data.get(key)
+                    if val is not None and str(val).strip() != "":
+                        data = {**data, "base_duration": val}
+                        break
+        return data
+
     @field_validator("service_id", "service_arrangement_id", "package_id", mode="before")
     @classmethod
     def _empty_uuid_to_none(cls, v: Any) -> Any:

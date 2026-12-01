@@ -1323,7 +1323,7 @@ class BookingService:
             booking.addons_duration = addons_duration
         if price_for_extra_minutes is not None:
             booking.price_for_extra_minutes = Decimal(str(price_for_extra_minutes))
-        if total_duration is not None:
+        if total_duration is not None and sessions is None:
             booking.total_duration = total_duration
         if total_amount is not None:
             old_amount = booking.total_amount

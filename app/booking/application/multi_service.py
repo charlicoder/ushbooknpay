@@ -193,6 +193,9 @@ def _build_one(
     base_duration = int(
         item.base_duration
         or db_service.get("duration_minutes")
+        or db_service.get("base_duration")
+        or db_service.get("duration")
+        or item_sd.get("duration_minutes")
         or item_sd.get("base_duration")
         or item_sd.get("duration")
         or 60
@@ -203,6 +206,7 @@ def _build_one(
         "category": service_category,
         "base_price": base_price,
         "base_duration": base_duration,
+        "duration_minutes": base_duration,
         "no_of_therapists_needed": int(db_service.get("no_of_therapists_needed") or item_sd.get("no_of_therapists_needed") or 1),
         **item_sd,
         "is_eligible_for_loyalty": is_eligible,

@@ -1527,7 +1527,7 @@ async def create_booking(
             appointment_end=appointment_end,
             duration_minutes=total_services_duration(service_entries) or 60,
             extra_minutes=int(body.extra_minutes or 0),
-            total_duration=body.total_duration,
+            total_duration=int(_session_plan.totals["total_duration"]) if _session_plan is not None else body.total_duration,
             addons_duration=int(body.addons_duration or 0) if body.addons_duration is not None else None,
             base_price=Decimal(str(_svcs_price)) if _session_plan is not None else (Decimal(str(fallback_base)) if fallback_base is not None else None),
             pricing=pricing,
