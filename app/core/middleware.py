@@ -82,16 +82,16 @@ def _get_real_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _extract_user_id_from_token(request: Request) -> str | None:
+def _extract_token_identity(request: Request) -> tuple[str | None, bool]:
     """
-    Extract user_id from the Bearer token *without* full validation.
+    Extract ``(user_id, is_staff)`` from the Bearer token *without* full validation.
 
-    We only need the subject claim for the rate-limit key; full JWT validation
-    happens inside the route handler. A malformed/missing token returns None.
+    We only need the subject/role claims for rate-limit bucketing; full JWT validation
+    happens inside the route handler. A malformed/missing token returns ``(None, False)``.
     """
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
-        return None
+        return None, False
     try:
         token = auth.split(" ", 1)[1]
         # JWT payload is the middle segment, base64url-encoded
@@ -101,9 +101,20 @@ def _extract_user_id_from_token(request: Request) -> str | None:
         payload_b64 += "=" * (padding % 4)
         payload = json.loads(base64.urlsafe_b64decode(payload_b64))
         uid = payload.get("user_id") or payload.get("sub") or ""
-        return str(uid) if uid else None
+        user_type = str(payload.get("user_type") or "").strip().lower()
+        is_staff = bool(
+            user_type in ("employee", "admin")
+            or payload.get("is_superuser")
+            or payload.get("is_staff")
+        )
+        return (str(uid) if uid else None), is_staff
     except Exception:
-        return None
+        return None, False
+
+
+def _extract_user_id_from_token(request: Request) -> str | None:
+    uid, _ = _extract_token_identity(request)
+    return uid
 
 # ── 1. Request ID ─────────────────────────────────────────────────────────────
 
@@ -228,7 +239,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Prefer per-user keying for authenticated requests.
-        user_id = _extract_user_id_from_token(request)
+        user_id, is_staff = _extract_token_identity(request)
         if user_id:
             key = f"rate:user:{user_id}"
             key_label = f"user:{user_id}"
@@ -236,24 +247,34 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             key = f"rate:ip:{real_ip}"
             key_label = f"ip:{real_ip}"
 
+        # Staff/admin desk users legitimately burst many read requests across schedule & reports.
+        effective_limit = max(self._limit * 5, 1500) if is_staff else self._limit
+
         try:
             pipe = self._redis.pipeline()
             await pipe.incr(key)
-            await pipe.expire(key, self._window)
+            await pipe.ttl(key)
             results = await pipe.execute()
-            count = results[0]
+            count = int(results[0])
+            ttl = int(results[1])
+            # Fixed-window TTL: set expiry ONLY on the first request (or if key has no TTL).
+            # Never reset TTL on every request, otherwise retrying locks the user out indefinitely.
+            if count == 1 or ttl < 0:
+                await self._redis.expire(key, self._window)
+                ttl = self._window
         except Exception as exc:
             logger.warning("rate_limit_redis_error", error=str(exc))
             # Fail open — do not block requests when Redis is unavailable
             return await call_next(request)
 
-        if count > self._limit:
+        if count > effective_limit:
+            retry_after = max(1, ttl)
             logger.warning(
                 "rate_limit_exceeded",
                 client_ip=real_ip,
                 rate_key=key_label,
                 count=count,
-                limit=self._limit,
+                limit=effective_limit,
                 method=request.method,
                 path=request.url.path,
             )
@@ -267,15 +288,15 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     },
                 },
                 headers={
-                    "Retry-After": str(self._window),
-                    "X-RateLimit-Limit": str(self._limit),
+                    "Retry-After": str(retry_after),
+                    "X-RateLimit-Limit": str(effective_limit),
                     "X-RateLimit-Remaining": "0",
                 },
             )
 
         response = await call_next(request)
-        response.headers["X-RateLimit-Limit"] = str(self._limit)
-        response.headers["X-RateLimit-Remaining"] = str(max(0, self._limit - count))
+        response.headers["X-RateLimit-Limit"] = str(effective_limit)
+        response.headers["X-RateLimit-Remaining"] = str(max(0, effective_limit - count))
         return response
 
 
