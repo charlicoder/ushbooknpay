@@ -254,7 +254,7 @@ def _therapist_booking_share(b: Booking, therapist_id: uuid.UUID) -> float:
 
     sessions = [s for s in (b.sessions or []) if isinstance(s, dict)] if isinstance(b.sessions, list) else []
 
-    session_groups: list[tuple[list[str], float]] = []
+    session_groups: list[tuple[list[str], float, float]] = []
     all_unique_tids: list[str] = []
 
     def _add_unique(tid_val: Any) -> str | None:
@@ -266,6 +266,26 @@ def _therapist_booking_share(b: Booking, therapist_id: uuid.UUID) -> float:
         if s not in all_unique_tids:
             all_unique_tids.append(s)
         return s
+
+    # Build booking-wide addon catalog price map from all services' service_data.addons
+    addon_cat_map: dict[str, float] = {}
+    for _s in sessions:
+        for _sv in (_s.get("services") or []):
+            if not isinstance(_sv, dict):
+                continue
+            _sd = _sv.get("service_data") if isinstance(_sv.get("service_data"), dict) else {}
+            for _ca in (_sd.get("addons") or []):
+                if not isinstance(_ca, dict):
+                    continue
+                _cp = float(_ca.get("price") or _ca.get("base_price") or 0)
+                if _cp <= 0:
+                    continue
+                _aid = str(_ca.get("id") or _ca.get("addon_id") or "").strip().lower()
+                _aname = str(_ca.get("name") or _ca.get("addon_name") or "").strip().lower()
+                if _aid and _aid not in addon_cat_map:
+                    addon_cat_map[_aid] = _cp
+                if _aname and _aname not in addon_cat_map:
+                    addon_cat_map[_aname] = _cp
 
     for sess in sessions:
         sess_tids: list[str] = []
@@ -279,8 +299,37 @@ def _therapist_booking_share(b: Booking, therapist_id: uuid.UUID) -> float:
             if norm and norm not in sess_tids:
                 sess_tids.append(norm)
         sess_price = float(sess.get("services_price") or sess.get("session_price") or 0)
+        cat_price = 0.0
+        for sv in (sess.get("services") or []):
+            if not isinstance(sv, dict):
+                continue
+            sd = sv.get("service_data") if isinstance(sv.get("service_data"), dict) else {}
+            pkg_carrier = float(sv.get("package_price") or total or 0)
+            sd_base = float(sd.get("base_price") or sd.get("price") or sv.get("original_base_price") or 0)
+            if sd_base > 0 and (pkg_carrier <= 0 or abs(sd_base - pkg_carrier) > 0.005):
+                cat_price += sd_base
+                continue
+            arr_prices = sd.get("arrangement_prices") if isinstance(sd.get("arrangement_prices"), list) else []
+            non_couple = [float(ap.get("price") or 0) for ap in arr_prices if isinstance(ap, dict) and float(ap.get("price") or 0) > 0 and str(ap.get("arrangement_type") or "").lower() != "couple_room"]
+            all_pos = [float(ap.get("price") or 0) for ap in arr_prices if isinstance(ap, dict) and float(ap.get("price") or 0) > 0]
+            if non_couple:
+                cat_price += min(non_couple)
+            elif all_pos:
+                cat_price += min(all_pos)
+            else:
+                cat_price += sd_base or float(sv.get("base_price") or 0)
+        for _a in (sess.get("addons") or []):
+            if not isinstance(_a, dict):
+                continue
+            _ap = float(_a.get("original_price") or _a.get("price") or _a.get("base_price") or 0)
+            if _ap <= 0:
+                _aid = str(_a.get("addon_id") or _a.get("id") or "").strip().lower()
+                _aname = str(_a.get("name") or _a.get("addon_name") or "").strip().lower()
+                _ap = addon_cat_map.get(_aid) or addon_cat_map.get(_aname) or 0.0
+            cat_price += _ap
+        cat_price += float(sess.get("price_for_extra_minutes") or sess.get("extra_price") or 0)
         if sess_tids:
-            session_groups.append((sess_tids, sess_price))
+            session_groups.append((sess_tids, sess_price, cat_price))
 
     # Include booking-level therapists if not already captured
     _add_unique(b.therapist_id)
@@ -290,20 +339,23 @@ def _therapist_booking_share(b: Booking, therapist_id: uuid.UUID) -> float:
     if len(all_unique_tids) <= 1:
         return total
 
-    # Service-wise division when every session has a positive service price (not carrier-zero pattern)
-    if (
-        len(session_groups) > 1
-        and all(p > 0 for _, p in session_groups)
-    ):
-        sum_prices = sum(p for _, p in session_groups)
-        if sum_prices > 0:
-            share = 0.0
-            for sess_tids, p in session_groups:
-                if tid_str in sess_tids:
-                    sess_share = total * (p / sum_prices)
-                    share += sess_share / len(sess_tids)
-            if share > 0:
-                return round(share, 3)
+    # Service-wise division when every session has a positive service price (or positive catalog price)
+    if len(session_groups) > 1:
+        use_weights: list[float] | None = None
+        if all(p > 0 for _, p, _ in session_groups):
+            use_weights = [p for _, p, _ in session_groups]
+        elif all(cp > 0 for _, _, cp in session_groups):
+            use_weights = [cp for _, _, cp in session_groups]
+        if use_weights is not None:
+            sum_prices = sum(use_weights)
+            if sum_prices > 0:
+                share = 0.0
+                for (sess_tids, _, _), w in zip(session_groups, use_weights):
+                    if tid_str in sess_tids:
+                        sess_share = total * (w / sum_prices)
+                        share += sess_share / len(sess_tids)
+                if share > 0:
+                    return round(share, 3)
 
     # Equal division across all unique therapists involved
     if tid_str in all_unique_tids:

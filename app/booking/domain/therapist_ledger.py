@@ -234,11 +234,128 @@ def build_completed_therapist_services(
 
     # Pre-compute session weights & price pools
     if is_package:
+        # Authoritative package price: never inflate by package-included add-ons or individual service sums.
+        # If addon_price was mistakenly added on top of the package price (e.g. legacy bookings where
+        # total_amount == base_price + addon_price with no extra minutes), use the package base_price
+        # (net of discount) so therapist attribution matches the actual package price & invoice.
+        _bk_base = max(_ZERO, _dec(getattr(booking, "base_price", None)))
+        _bk_addon = max(_ZERO, _dec(getattr(booking, "addon_price", None)))
+        _bk_extra = max(_ZERO, _dec(getattr(booking, "price_for_extra_minutes", None)))
+        _bk_disc = max(_ZERO, _dec(getattr(booking, "discount", None)))
+        if (
+            _bk_base > _ZERO
+            and _bk_addon > _ZERO
+            and _bk_extra == _ZERO
+            and booking_total >= (_bk_base + _bk_addon - _bk_disc - Decimal("0.010"))
+        ):
+            booking_total = max(_ZERO, (_bk_base - _bk_disc).quantize(_QUANT, rounding=ROUND_HALF_UP))
+
         # Package service division:
-        # 1. Service-wise if multiple sessions ALL carry positive service prices (not carrier-zero pattern).
-        # 2. Otherwise divide booking_total equally among all unique therapists involved.
+        # 1. Service-wise if multiple sessions ALL carry positive session prices (not carrier-zero pattern).
+        # 2. Otherwise, if multiple sessions ALL carry positive catalog service prices (service_data.base_price),
+        #    divide booking_total proportionally by each session's catalog service price (e.g. Massage 24 vs Jacuzzi 5).
+        # 3. Otherwise divide booking_total equally among all unique therapists involved.
+        def _service_catalog_price(sv: dict[str, Any], sess: dict[str, Any], pkg_carrier: Decimal, th_count: int) -> Decimal:
+            sd = sv.get("service_data") if isinstance(sv.get("service_data"), dict) else {}
+            sd_base = _dec(sd.get("base_price") or sd.get("price") or sv.get("original_base_price"))
+            # Use sd.base_price directly when positive and not overwritten with the carrier package price
+            if sd_base > _ZERO and (pkg_carrier <= _ZERO or sd_base != pkg_carrier):
+                return sd_base
+            # Otherwise extract the catalog price from untouched service_data.arrangement_prices
+            arr_prices = sd.get("arrangement_prices") if isinstance(sd.get("arrangement_prices"), list) else []
+            sess_arr_id = str(sess.get("service_arrangement_id") or "").strip().lower()
+            non_couple: list[Decimal] = []
+            couple: list[Decimal] = []
+            all_pos: list[Decimal] = []
+            for ap in arr_prices:
+                if not isinstance(ap, dict):
+                    continue
+                p = _dec(ap.get("price"))
+                if p <= _ZERO:
+                    continue
+                if sess_arr_id and str(ap.get("arrangement_id") or "").strip().lower() == sess_arr_id:
+                    return p
+                all_pos.append(p)
+                if str(ap.get("arrangement_type") or "").strip().lower() == "couple_room":
+                    couple.append(p)
+                else:
+                    non_couple.append(p)
+            if th_count >= 2 and couple:
+                return min(couple)
+            if non_couple:
+                return min(non_couple)
+            if all_pos:
+                return min(all_pos)
+            return sd_base if sd_base > _ZERO else _dec(sv.get("base_price") or sv.get("price"))
+
+        # Build a booking-wide catalog price map for addons (by addon_id and lowercase name)
+        # from all services' untouched service_data.addons so package-included addons (stored
+        # with price=0.000 on the session) still contribute their catalog price to the weight.
+        addon_catalog_prices: dict[str, Decimal] = {}
+        _all_svcs_for_addon_map: list[dict[str, Any]] = []
+        for _s in raw_sessions:
+            for _sv in (_s.get("services") or []):
+                if isinstance(_sv, dict):
+                    _all_svcs_for_addon_map.append(_sv)
+        _top_sd = getattr(booking, "service_data", None)
+        if isinstance(_top_sd, dict):
+            _all_svcs_for_addon_map.append({"service_data": _top_sd})
+        for _sv in _all_svcs_for_addon_map:
+            _sd = _sv.get("service_data") if isinstance(_sv.get("service_data"), dict) else {}
+            for _ca in (_sd.get("addons") or []):
+                if not isinstance(_ca, dict):
+                    continue
+                _cp = _dec(_ca.get("price") or _ca.get("base_price"))
+                if _cp <= _ZERO:
+                    continue
+                _aid = str(_ca.get("id") or _ca.get("addon_id") or "").strip().lower()
+                _aname = str(_ca.get("name") or _ca.get("addon_name") or "").strip().lower()
+                if _aid and _aid not in addon_catalog_prices:
+                    addon_catalog_prices[_aid] = _cp
+                if _aname and _aname not in addon_catalog_prices:
+                    addon_catalog_prices[_aname] = _cp
+
+        def _session_catalog_price(sess: dict[str, Any], th_count: int) -> Decimal:
+            svcs = sess.get("services") if isinstance(sess.get("services"), list) else []
+            total_cat = _ZERO
+            for sv in svcs:
+                if not isinstance(sv, dict):
+                    continue
+                pkg_carrier = _dec(sv.get("package_price")) or booking_total
+                total_cat += _service_catalog_price(sv, sess, pkg_carrier, th_count)
+            # Include session add-ons catalog prices
+            for a in (sess.get("addons") or []):
+                if not isinstance(a, dict):
+                    continue
+                ap = _dec(a.get("original_price") or a.get("price") or a.get("base_price"))
+                if ap <= _ZERO:
+                    _aid = str(a.get("addon_id") or a.get("id") or "").strip().lower()
+                    _aname = str(a.get("name") or a.get("addon_name") or "").strip().lower()
+                    ap = addon_catalog_prices.get(_aid) or addon_catalog_prices.get(_aname) or _ZERO
+                total_cat += ap
+            # Include session extra minutes price (explicit or derived from service catalog rate)
+            ex_p = _dec(sess.get("price_for_extra_minutes") or sess.get("extra_price"))
+            if ex_p <= _ZERO:
+                ex_mins = _int(sess.get("extra_minutes"))
+                if ex_mins > 0 and svcs and isinstance(svcs[0], dict):
+                    _sd0 = svcs[0].get("service_data") if isinstance(svcs[0].get("service_data"), dict) else {}
+                    _unit_m = _int(_sd0.get("extra_minutes"))
+                    _unit_p = _dec(_sd0.get("price_for_extra_minutes"))
+                    if _unit_m > 0 and _unit_p > _ZERO:
+                        ex_p = (_unit_p * Decimal(ex_mins) / Decimal(_unit_m)).quantize(_QUANT, rounding=ROUND_HALF_UP)
+            total_cat += ex_p
+            return total_cat
+
         sess_prices = [_dec(s.get("services_price") or s.get("session_price")) for s in raw_sessions]
         can_divide_service_wise = len(raw_sessions) > 1 and all(p > _ZERO for p in sess_prices)
+        if not can_divide_service_wise and len(raw_sessions) > 1:
+            cat_prices = [
+                _session_catalog_price(s, len(th_list))
+                for s, th_list in zip(raw_sessions, session_therapists)
+            ]
+            if all(p > _ZERO for p in cat_prices):
+                sess_prices = cat_prices
+                can_divide_service_wise = True
         sum_sess_prices = sum(sess_prices, _ZERO)
 
         rows_per_therapist: dict[str, int] = {}
@@ -333,12 +450,20 @@ def build_completed_therapist_services(
         return entries
 
     # Regular (non-package) single or multi-service booking:
-    # Use discounted prices when present; scale proportionally to booking_total if needed;
-    # split each session equally across therapists co-working that session.
+    # Use discounted prices when present; include session/booking addons & extra minutes;
+    # scale proportionally to booking_total if needed; split each session equally across co-therapists.
+    _bk_addons = [a for a in (getattr(booking, "addons", None) or []) if isinstance(a, dict)]
+    _bk_addon_price = max(_ZERO, _dec(getattr(booking, "addon_price", None)))
+    _bk_extra_mins = _int(getattr(booking, "extra_minutes", None))
+    _bk_extra_price = max(_ZERO, _dec(getattr(booking, "price_for_extra_minutes", None)))
+    _single_sess = len(raw_sessions) == 1
+
     raw_sess_totals: list[Decimal] = []
     for sess in raw_sessions:
         sess_svcs = [sv for sv in (sess.get("services") or []) if isinstance(sv, dict)]
         sess_adds = [a for a in (sess.get("addons") or []) if isinstance(a, dict)]
+        if not sess_adds and _single_sess and _bk_addons:
+            sess_adds = _bk_addons
         sv_sum = sum(
             (_dec(sv.get("discounted_price") if sv.get("discounted_price") not in (None, "") else sv.get("base_price")) for sv in sess_svcs),
             _ZERO,
@@ -347,11 +472,15 @@ def build_completed_therapist_services(
             (_dec(a.get("discounted_price") if a.get("discounted_price") not in (None, "") else a.get("price")) for a in sess_adds),
             _ZERO,
         )
+        if ad_sum <= _ZERO:
+            ad_sum = _dec(sess.get("addons_price")) or (_bk_addon_price if _single_sess else _ZERO)
         ex_sum = _dec(
             sess.get("discounted_extra_price")
             if sess.get("discounted_extra_price") not in (None, "")
             else sess.get("price_for_extra_minutes")
         )
+        if ex_sum <= _ZERO and _single_sess and _bk_extra_price > _ZERO:
+            ex_sum = _bk_extra_price
         st = sv_sum + ad_sum + ex_sum
         if st <= _ZERO:
             st = _dec(sess.get("discounted_total_price") or sess.get("session_price"))
@@ -365,12 +494,17 @@ def build_completed_therapist_services(
         th_divisor = Decimal(max(1, len(th_list)))
         sess_svcs_raw = [sv for sv in (sess.get("services") or []) if isinstance(sv, dict)]
         sess_addons_raw = [a for a in (sess.get("addons") or []) if isinstance(a, dict)]
-        sess_extra_mins = _int(sess.get("extra_minutes"))
+        if not sess_addons_raw and _single_sess and _bk_addons:
+            sess_addons_raw = _bk_addons
+        sess_extra_mins = _int(sess.get("extra_minutes")) or (_bk_extra_mins if _single_sess else 0)
         sess_extra_price_raw = _dec(
             sess.get("discounted_extra_price")
             if sess.get("discounted_extra_price") not in (None, "")
             else sess.get("price_for_extra_minutes")
         )
+        if sess_extra_price_raw <= _ZERO and _single_sess and _bk_extra_price > _ZERO:
+            sess_extra_price_raw = _bk_extra_price
+        sess_fallback_addon_price = _dec(sess.get("addons_price")) or (_bk_addon_price if _single_sess else _ZERO)
         sess_dur = _int(sess.get("total_session_duration")) or (
             sum(_int(sv.get("duration_minutes")) for sv in sess_svcs_raw)
             + sum(_int(a.get("duration_minutes")) for a in sess_addons_raw)
@@ -407,6 +541,8 @@ def build_completed_therapist_services(
                     "duration_minutes": _int(a.get("duration_minutes") or a.get("duration")),
                     "price": _money(ap_share),
                 })
+            if addon_price_sum <= _ZERO and sess_fallback_addon_price > _ZERO:
+                addon_price_sum = (sess_fallback_addon_price * scale / th_divisor).quantize(_QUANT, rounding=ROUND_HALF_UP)
 
             extra_share = (sess_extra_price_raw * scale / th_divisor).quantize(_QUANT, rounding=ROUND_HALF_UP)
             row_total = (svc_price_sum + addon_price_sum + extra_share).quantize(_QUANT, rounding=ROUND_HALF_UP)
