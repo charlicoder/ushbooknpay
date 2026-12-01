@@ -1606,6 +1606,8 @@ class BookingService:
                 booking.completed_therapist_services = build_completed_therapist_services(
                     booking, completed_at=booking.completed_at
                 )
+            if therapist_id is not None or sessions is not None or appointment_start is not None:
+                await self._repo.delete_hold(booking_id)
             await self._repo.update(booking)
             try:
                 current_status = BookingStatus(booking.status)

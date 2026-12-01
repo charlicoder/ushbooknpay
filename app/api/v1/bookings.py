@@ -2589,26 +2589,72 @@ async def update_booking(
                 (_secondary_therapist_data_out(updated) or {}).get("name") or None
             )
 
-        await ushauth.update_appointment_cache_by_booking_id(
-            booking_id=str(booking_id),
-            appointment_date=appt_dt_str,
-            appointment_time=appt_time_str,
-            duration=duration_val,
-            therapist_id=str(updated.therapist_id) if updated.therapist_id else None,
-            status=cache_status,
-            payment_status=cache_payment_status,
-            branch_id=str(updated.branch_id) if updated.branch_id else None,
-            service_arrangement_id=str(updated.service_arrangement_id) if updated.service_arrangement_id else None,
-            services=cache_services_payload(get_booking_services(updated)),
-            sessions=cache_sessions_payload(_upd_session_plan.sessions) if _upd_session_plan is not None else (cache_sessions_payload(get_booking_sessions(updated)) if get_booking_sessions(updated) else None),
-            **_cache_extra,
+        _sessions_payload = (
+            cache_sessions_payload(_upd_session_plan.sessions)
+            if _upd_session_plan is not None
+            else (cache_sessions_payload(get_booking_sessions(updated)) if get_booking_sessions(updated) else None)
         )
-        logger.info(
-            "appointment_cache_updated_on_booking_update",
-            booking_id=str(booking_id),
-            appointment_date=appt_dt_str,
-            appointment_time=appt_time_str,
-        )
+        _services_payload = cache_services_payload(get_booking_services(updated))
+
+        try:
+            await ushauth.update_appointment_cache_by_booking_id(
+                booking_id=str(booking_id),
+                appointment_date=appt_dt_str,
+                appointment_time=appt_time_str,
+                duration=duration_val,
+                therapist_id=str(updated.therapist_id) if updated.therapist_id else None,
+                status=cache_status,
+                payment_status=cache_payment_status,
+                branch_id=str(updated.branch_id) if updated.branch_id else None,
+                service_arrangement_id=str(updated.service_arrangement_id) if updated.service_arrangement_id else None,
+                services=_services_payload,
+                sessions=_sessions_payload,
+                **_cache_extra,
+            )
+            logger.info(
+                "appointment_cache_updated_on_booking_update",
+                booking_id=str(booking_id),
+                appointment_date=appt_dt_str,
+                appointment_time=appt_time_str,
+            )
+        except Exception as upd_exc:
+            # If no cache rows existed yet (e.g. 404) and booking is active/completed,
+            # create them so therapist & room schedules stay in sync.
+            if _b_status not in ("cancelled", "parked", "payment_failed") and updated.therapist_id and appt_dt_str and appt_time_str:
+                _btype = "home" if str(getattr(updated, "booking_type", "") or "").lower() in ("home_service", "home") else "branch"
+                _create_pstatus = (
+                    "paid" if cache_payment_status in ("success", "paid") else (cache_payment_status or "pending")
+                )
+                await ushauth.create_appointment_cache(
+                    service_arrangement_id=str(updated.service_arrangement_id) if updated.service_arrangement_id else None,
+                    therapist_id=str(updated.therapist_id),
+                    booking_id=str(booking_id),
+                    appointment_date=appt_dt_str,
+                    appointment_time=appt_time_str,
+                    booking_type=_btype,
+                    duration=duration_val,
+                    status=cache_status or "confirmed",
+                    payment_status=_create_pstatus,
+                    customer_id=str(updated.customer_id) if updated.customer_id else None,
+                    customer_name=str(ev_data.get("customer_name") or "") or None,
+                    branch_id=str(updated.branch_id) if updated.branch_id else None,
+                    branch_name=str(ev_data.get("branch_name") or "") or None,
+                    service_id=str(updated.service_id) if updated.service_id else None,
+                    service_name=str(ev_data.get("service_name") or "") or None,
+                    services=_services_payload,
+                    secondary_therapist_id=_updated_secondary,
+                    secondary_therapist_name=(
+                        (_secondary_therapist_data_out(updated) or {}).get("name") or None
+                    ),
+                    sessions=_sessions_payload,
+                )
+                logger.info(
+                    "appointment_cache_created_fallback_on_booking_update",
+                    booking_id=str(booking_id),
+                    prior_error=str(upd_exc),
+                )
+            else:
+                raise
     except Exception as exc:
         logger.warning(
             "appointment_cache_update_on_booking_update_failed",
