@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import os
+from pathlib import Path
 import socket
 from typing import Literal
 
@@ -65,7 +66,7 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(str(Path(__file__).resolve().parents[2] / ".env"), ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -382,6 +383,16 @@ class Settings(BaseSettings):
         ge=1,
         le=730,
         description="Number of days after creation that a gift voucher expires.",
+    )
+    VOUCHER_RECONCILE_ENABLED: bool = Field(
+        default=True,
+        description="Run periodic background reconciler for overdue scheduled gift vouchers.",
+    )
+    VOUCHER_RECONCILE_INTERVAL_MINUTES: int = Field(
+        default=180,
+        ge=1,
+        le=1440,
+        description="Interval in minutes between overdue scheduled gift voucher reconcile runs (default 180).",
     )
     LOYALTY_POINTS_EXPIRY_DAYS: int = Field(
         default=180,

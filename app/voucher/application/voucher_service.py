@@ -394,13 +394,9 @@ class GiftVoucherService:
         )
 
         if initial_status == GiftVoucherStatus.ACTIVE.value:
-            asyncio.create_task(
-                self._emit_status_event(voucher, GiftVoucherStatus.ACTIVE)
-            )
+            await self._emit_status_event(voucher, GiftVoucherStatus.ACTIVE)
         elif initial_status == GiftVoucherStatus.SCHEDULED.value:
-            asyncio.create_task(
-                self._emit_status_event(voucher, GiftVoucherStatus.SCHEDULED)
-            )
+            await self._emit_status_event(voucher, GiftVoucherStatus.SCHEDULED)
 
         return voucher
 
@@ -620,11 +616,9 @@ class GiftVoucherService:
             actor_id=actor_id,
         )
 
-        # ── Emit SQS event (fire-and-forget, best-effort) ────────────────
+        # ── Emit SQS event (awaited so publish completes reliably) ────────
         if old_status != target_status.value:
-            asyncio.create_task(
-                self._emit_status_event(voucher, target_status)
-            )
+            await self._emit_status_event(voucher, target_status)
 
         return voucher
 
@@ -1265,9 +1259,7 @@ class GiftVoucherService:
 
         # ── 5. Emit SQS domain event if status changed ───────────────────
         if target_status is not None and old_status != target_status.value:
-            asyncio.create_task(
-                self._emit_status_event(voucher, target_status)
-            )
+            await self._emit_status_event(voucher, target_status)
 
         return voucher
 
@@ -1531,9 +1523,9 @@ class GiftVoucherService:
         """
         Publish the appropriate SQS domain event for *status*.
 
-        This is called as a background task (asyncio.create_task) to avoid
-        blocking the HTTP response. Errors are caught and logged but NOT
-        re-raised so they cannot corrupt the DB transaction.
+        Awaited inline so the SQS publish completes before returning.
+        Errors are caught and logged but NOT re-raised so they cannot
+        corrupt the DB transaction.
         """
         snapshot = voucher.to_snapshot()
 
@@ -1628,9 +1620,7 @@ class GiftVoucherService:
         )
 
         # Emit VoucherActiveEvent so recipient receives the secret code via SMS/WhatsApp
-        asyncio.create_task(
-            self._emit_status_event(voucher, GiftVoucherStatus.ACTIVE)
-        )
+        await self._emit_status_event(voucher, GiftVoucherStatus.ACTIVE)
 
         return voucher
 

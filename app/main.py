@@ -184,6 +184,10 @@ async def lifespan(app: FastAPI):
 
         background_tasks.append(asyncio.create_task(run_expiry_forever()))
         background_tasks.append(asyncio.create_task(run_invoice_retry_forever()))
+    if settings.VOUCHER_RECONCILE_ENABLED:
+        from app.voucher.application.tasks import run_voucher_reconcile_forever
+
+        background_tasks.append(asyncio.create_task(run_voucher_reconcile_forever()))
 
     yield
 
