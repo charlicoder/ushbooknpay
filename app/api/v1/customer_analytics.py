@@ -75,8 +75,13 @@ class VoucherSummaryItem(BaseModel):
 class CustomerVoucherAnalytics(BaseModel):
     total_count: int = 0
     sent_count: int = 0
+    sent_paid_count: int = 0
+    pending_count: int = 0
+    pending_amount: float = 0.0
     received_count: int = 0
+    received_vouchers_value: float = 0.0
     active_count: int = 0
+    active_value: float = 0.0
     redeemed_count: int = 0
     total_spent_on_vouchers: float = 0.0
     currency: str = "KWD"
@@ -113,6 +118,8 @@ class CustomerFinancialAnalytics(BaseModel):
     total_spent: float = 0.0
     total_spent_bookings: float = 0.0
     total_spent_vouchers: float = 0.0
+    received_vouchers_value: float = 0.0
+    pending_vouchers_amount: float = 0.0
     total_refunded: float = 0.0
     net_revenue: float = 0.0
     average_order_value: float = 0.0
@@ -164,7 +171,7 @@ async def get_customer_analytics(
     refresh: bool = Query(default=False, description="Bypass cache and force recalculation"),
     _: OptionalUser = None,
 ) -> CustomerFullAnalyticsResponse:
-    cache_key = f"analytics:customer:{customer_id}:{phone or ''}"
+    cache_key = f"analytics:customer:v2:{customer_id}:{phone or ''}"
     if not refresh and redis is not None:
         try:
             cached = await redis.get(cache_key)
@@ -178,6 +185,26 @@ async def get_customer_analytics(
             logger.debug("customer_analytics_cache_miss_error", error=str(exc))
 
     now_utc = datetime.now(timezone.utc)
+
+    # Normalise phone variants (+965..., 965..., 8-digit local) for reliable matching
+    phone_variants: list[str] = []
+    if phone and phone.strip():
+        cp = phone.strip()
+        digits = "".join(c for c in cp if c.isdigit())
+        if digits.startswith("00"):
+            digits = digits[2:]
+        candidates = [cp]
+        if digits:
+            candidates.extend([digits, f"+{digits}"])
+            if digits.startswith("965") and len(digits) == 11:
+                local8 = digits[3:]
+                candidates.extend([local8, f"+965{local8}", f"965{local8}"])
+            elif len(digits) == 8:
+                candidates.extend([f"965{digits}", f"+965{digits}"])
+        phone_variants = list(dict.fromkeys(c for c in candidates if c))
+
+    PAID_VOUCHER_STATUSES = {"active", "scheduled", "redeemed", "partially_redeemed", "expired"}
+    PENDING_VOUCHER_STATUSES = {"payment_pending", "pending", "created"}
 
     # ── 1. Query Loyalty Account & Transactions ──
     loyalty_stmt = select(LoyaltyAccount).where(LoyaltyAccount.customer_id == customer_id)
@@ -222,24 +249,27 @@ async def get_customer_analytics(
         )
 
     # ── 2. Query Gift Vouchers ──
-    # Sent vouchers: sender_id == customer_id
+    # Sent vouchers: match by sender_id OR sender phone inside sender_data JSONB
+    sent_conds = [GiftVoucher.sender_id == customer_id]
+    if phone_variants:
+        sent_conds.append(GiftVoucher.sender_data["phone_number"].astext.in_(phone_variants))
+        sent_conds.append(GiftVoucher.sender_data["mobile"].astext.in_(phone_variants))
+        sent_conds.append(GiftVoucher.sender_data["phone"].astext.in_(phone_variants))
+
     sent_stmt = (
         select(GiftVoucher)
-        .where(GiftVoucher.sender_id == customer_id)
+        .where(or_(*sent_conds))
         .order_by(GiftVoucher.created_at.desc())
     )
     sent_res = await session.execute(sent_stmt)
     sent_vouchers = sent_res.scalars().all()
 
-    # Received vouchers: recipient_id == customer_id OR recipient_phone == phone
+    # Received vouchers: recipient_id == customer_id OR recipient_phone / recipient_data phone
     recv_conds = [GiftVoucher.recipient_id == customer_id]
-    if phone and phone.strip():
-        cp = phone.strip()
-        recv_conds.append(GiftVoucher.recipient_phone == cp)
-        if cp.startswith("+"):
-            recv_conds.append(GiftVoucher.recipient_phone == cp[1:])
-        else:
-            recv_conds.append(GiftVoucher.recipient_phone == f"+{cp}")
+    if phone_variants:
+        recv_conds.append(GiftVoucher.recipient_phone.in_(phone_variants))
+        recv_conds.append(GiftVoucher.recipient_data["phone_number"].astext.in_(phone_variants))
+        recv_conds.append(GiftVoucher.recipient_data["mobile"].astext.in_(phone_variants))
 
     recv_stmt = (
         select(GiftVoucher)
@@ -253,21 +283,40 @@ async def get_customer_analytics(
     sent_ids = {v.id for v in sent_vouchers}
     unique_received = [v for v in received_vouchers if v.id not in sent_ids]
 
-    sent_spent = sum(
-        float(v.total_amount or 0)
-        for v in sent_vouchers
-        if str(v.status).lower() not in ("cancelled", "expired")
-    )
+    sent_paid_vouchers = [
+        v for v in sent_vouchers if str(v.status or "").lower() in PAID_VOUCHER_STATUSES
+    ]
+    sent_pending_vouchers = [
+        v for v in sent_vouchers if str(v.status or "").lower() in PENDING_VOUCHER_STATUSES
+    ]
+    received_paid_vouchers = [
+        v for v in unique_received if str(v.status or "").lower() in PAID_VOUCHER_STATUSES
+    ]
+
+    sent_spent = sum(float(v.total_amount or 0) for v in sent_paid_vouchers)
+    pending_vouchers_amount = sum(float(v.total_amount or 0) for v in sent_pending_vouchers)
+    received_vouchers_value = sum(float(v.total_amount or 0) for v in received_paid_vouchers)
 
     all_cust_vouchers = list(sent_vouchers) + unique_received
-    active_vouchers_count = sum(1 for v in all_cust_vouchers if str(v.status).lower() == "active")
-    redeemed_vouchers_count = sum(1 for v in all_cust_vouchers if str(v.status).lower() == "redeemed")
+    active_vouchers = [
+        v for v in all_cust_vouchers if str(v.status or "").lower() in ("active", "scheduled")
+    ]
+    active_vouchers_count = len(active_vouchers)
+    active_vouchers_value = sum(float(v.total_amount or 0) for v in active_vouchers)
+    redeemed_vouchers_count = sum(
+        1 for v in all_cust_vouchers if str(v.status or "").lower() in ("redeemed", "partially_redeemed")
+    )
 
     voucher_data = CustomerVoucherAnalytics(
         total_count=len(sent_vouchers) + len(unique_received),
         sent_count=len(sent_vouchers),
+        sent_paid_count=len(sent_paid_vouchers),
+        pending_count=len(sent_pending_vouchers),
+        pending_amount=round(pending_vouchers_amount, 3),
         received_count=len(unique_received),
+        received_vouchers_value=round(received_vouchers_value, 3),
         active_count=active_vouchers_count,
+        active_value=round(active_vouchers_value, 3),
         redeemed_count=redeemed_vouchers_count,
         total_spent_on_vouchers=round(sent_spent, 3),
         currency="KWD",
@@ -302,9 +351,15 @@ async def get_customer_analytics(
     )
 
     # ── 3. Query Bookings ──
+    booking_conds = [Booking.customer_id == customer_id]
+    if phone_variants:
+        booking_conds.append(Booking.customer_data["phone_number"].astext.in_(phone_variants))
+        booking_conds.append(Booking.customer_data["mobile"].astext.in_(phone_variants))
+        booking_conds.append(Booking.customer_data["phone"].astext.in_(phone_variants))
+
     booking_stmt = (
         select(Booking)
-        .where(Booking.customer_id == customer_id)
+        .where(or_(*booking_conds))
         .order_by(Booking.appointment_start.desc())
     )
     booking_res = await session.execute(booking_stmt)
@@ -373,16 +428,21 @@ async def get_customer_analytics(
     pmt_res = await session.execute(pmt_stmt)
     payments = pmt_res.scalars().all()
 
-    # Sum spending from bookings (paid/completed)
-    booking_spent = sum(
-        float(b.total_amount or 0)
-        for b in bookings
-        if str(b.status).lower() == "completed" or str(b.payment_status).lower() in ("paid", "success")
-    )
+    # Sum spending from bookings (paid/completed, excluding cancelled & voucher-paid bookings to avoid double-counting)
+    paid_bookings = [
+        b for b in bookings
+        if str(b.status or "").lower() != "cancelled"
+        and str(getattr(b, "payment_type", "") or "").lower() != "gift_voucher"
+        and (
+            str(b.status or "").lower() == "completed"
+            or str(b.payment_status or "").lower() in ("paid", "success")
+        )
+    ]
+    booking_spent = sum(float(b.total_amount or 0) for b in paid_bookings)
     total_refunded = sum(float(p.amount_refunded or 0) for p in payments)
     total_spent_combined = round(booking_spent + sent_spent, 3)
     net_rev = max(0.0, round(total_spent_combined - total_refunded, 3))
-    total_orders_count = len(completed_bookings) + len(sent_vouchers)
+    total_orders_count = len(paid_bookings) + len(sent_paid_vouchers)
     avg_order_val = (
         round(total_spent_combined / total_orders_count, 3)
         if total_orders_count > 0
@@ -393,11 +453,13 @@ async def get_customer_analytics(
         total_spent=total_spent_combined,
         total_spent_bookings=round(booking_spent, 3),
         total_spent_vouchers=round(sent_spent, 3),
+        received_vouchers_value=round(received_vouchers_value, 3),
+        pending_vouchers_amount=round(pending_vouchers_amount, 3),
         total_refunded=round(total_refunded, 3),
         net_revenue=net_rev,
         average_order_value=avg_order_val,
         currency="KWD",
-        total_transactions=len(payments) or total_orders_count,
+        total_transactions=total_orders_count,
     )
 
     # ── 5. Marketing & CRM Insights ──
