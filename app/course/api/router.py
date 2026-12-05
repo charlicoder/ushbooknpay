@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from app.api.deps import CurrentUser, DBSession, USHAuthDep
 from app.common.pagination import make_paginated_response
 from app.common.utils import utcnow
-from app.core.security import TokenPayload, require_permission
+from app.core.security import TokenPayload, require_any_permission
 from app.course.api.schemas import (
     CancelRequest,
     ConfirmPaymentRequest,
@@ -34,10 +34,30 @@ from app.course.infrastructure.repository import CourseSubscriptionRepository
 
 router = APIRouter(prefix="/course-subscriptions", tags=["Course Subscriptions"])
 
-PERM_VIEW = "course_subscriptions.view"
-PERM_SELL = "course_subscriptions.sell"
-PERM_REDEEM = "course_subscriptions.redeem"
-PERM_REFUND = "course_subscriptions.refund"
+PERM_VIEW = (
+    "course_subscriptions.view",
+    "deskmenu.bookings.course_subscriptions",
+    "deskmenu.bookings.course_subscriptions.sell",
+    "deskmenu.bookings.course_subscriptions.redeem",
+)
+PERM_SELL = (
+    "course_subscriptions.sell",
+    "deskmenu.bookings.course_subscriptions.sell",
+)
+PERM_CANCEL = (
+    "course_subscriptions.cancel",
+    "deskmenu.bookings.course_subscriptions.cancel",
+    "course_subscriptions.sell",
+    "deskmenu.bookings.course_subscriptions.sell",
+)
+PERM_REDEEM = (
+    "course_subscriptions.redeem",
+    "deskmenu.bookings.course_subscriptions.redeem",
+)
+PERM_REFUND = (
+    "course_subscriptions.refund",
+    "deskmenu.bookings.course_subscriptions.refund",
+)
 
 
 def _actor(user: TokenPayload) -> tuple[str, dict[str, Any]]:
@@ -87,7 +107,7 @@ async def _list(
 async def list_course_subscriptions(
     request: Request,
     session: DBSession,
-    _user: TokenPayload = Depends(require_permission(PERM_VIEW)),
+    _user: TokenPayload = Depends(require_any_permission(*PERM_VIEW)),
     course_id: uuid.UUID | None = Query(default=None),
     customer_id: uuid.UUID | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
@@ -115,7 +135,7 @@ async def create_course_subscription(
     request: Request,
     session: DBSession,
     ushauth: USHAuthDep,
-    user: TokenPayload = Depends(require_permission(PERM_SELL)),
+    user: TokenPayload = Depends(require_any_permission(*PERM_SELL)),
 ) -> JSONResponse:
     actor_id, actor_data = _actor(user)
     service = CourseSubscriptionService(session, ushauth_client=ushauth)
@@ -138,7 +158,7 @@ async def list_customer_course_subscriptions(
     customer_id: uuid.UUID,
     request: Request,
     session: DBSession,
-    _user: TokenPayload = Depends(require_permission(PERM_VIEW)),
+    _user: TokenPayload = Depends(require_any_permission(*PERM_VIEW)),
     redeemable: bool | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=100, ge=1, le=100),
@@ -152,7 +172,7 @@ async def list_customer_course_subscriptions(
 async def get_course_subscription(
     subscription_id: uuid.UUID,
     session: DBSession,
-    _user: TokenPayload = Depends(require_permission(PERM_VIEW)),
+    _user: TokenPayload = Depends(require_any_permission(*PERM_VIEW)),
 ) -> JSONResponse:
     service = CourseSubscriptionService(session)
     sub = await service.get(subscription_id)
@@ -163,7 +183,7 @@ async def get_course_subscription(
 async def list_course_subscription_sessions(
     subscription_id: uuid.UUID,
     session: DBSession,
-    _user: TokenPayload = Depends(require_permission(PERM_VIEW)),
+    _user: TokenPayload = Depends(require_any_permission(*PERM_VIEW)),
 ) -> JSONResponse:
     service = CourseSubscriptionService(session)
     sub = await service.get(subscription_id)
@@ -175,7 +195,7 @@ async def confirm_course_payment(
     subscription_id: uuid.UUID,
     body: ConfirmPaymentRequest,
     session: DBSession,
-    user: TokenPayload = Depends(require_permission(PERM_SELL)),
+    user: TokenPayload = Depends(require_any_permission(*PERM_SELL)),
 ) -> JSONResponse:
     actor_id, actor_data = _actor(user)
     service = CourseSubscriptionService(session)
@@ -197,7 +217,7 @@ async def create_course_payment_link(
     subscription_id: uuid.UUID,
     body: PaymentLinkRequest,
     session: DBSession,
-    user: TokenPayload = Depends(require_permission(PERM_SELL)),
+    user: TokenPayload = Depends(require_any_permission(*PERM_SELL)),
 ) -> JSONResponse:
     actor_id, actor_data = _actor(user)
     service = CourseSubscriptionService(session)
@@ -212,7 +232,7 @@ async def cancel_course_subscription(
     subscription_id: uuid.UUID,
     body: CancelRequest,
     session: DBSession,
-    _user: TokenPayload = Depends(require_permission(PERM_SELL)),
+    _user: TokenPayload = Depends(require_any_permission(*PERM_CANCEL)),
 ) -> JSONResponse:
     sub = await CourseSubscriptionService(session).cancel(subscription_id, reason=body.reason)
     return _ok(serialize_subscription(sub))
@@ -223,7 +243,7 @@ async def refund_course_subscription(
     subscription_id: uuid.UUID,
     body: RefundRequest,
     session: DBSession,
-    user: TokenPayload = Depends(require_permission(PERM_REFUND)),
+    user: TokenPayload = Depends(require_any_permission(*PERM_REFUND)),
 ) -> JSONResponse:
     actor_id, actor_data = _actor(user)
     sub = await CourseSubscriptionService(session).refund(

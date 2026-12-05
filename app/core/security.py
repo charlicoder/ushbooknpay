@@ -596,6 +596,30 @@ def require_permission(codename: str):
     return _check
 
 
+def require_any_permission(*codenames: str):
+    """
+    FastAPI dependency factory: verifies the authenticated user holds at least
+    one of the given RBAC permission codenames.
+    """
+
+    async def _check(
+        payload: TokenPayload = Depends(require_authenticated_user),
+    ) -> TokenPayload:
+        if not any(payload.has_permission(c) for c in codenames):
+            primary = codenames[0] if codenames else "unknown"
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "PERMISSION_DENIED",
+                    "message": f"Permission '{primary}' is required.",
+                    "required": list(codenames),
+                },
+            )
+        return payload
+
+    return _check
+
+
 async def require_employee_user(
     payload: TokenPayload = Depends(require_authenticated_user),
 ) -> TokenPayload:

@@ -676,7 +676,10 @@ async def create_booking(
     # ── Course redemption (contract E): the server forces the course semantics ──
     is_course_redemption = getattr(body, "course_subscription_id", None) is not None
     if is_course_redemption:
-        if not current_user.has_permission("course_subscriptions.redeem"):
+        if not (
+            current_user.has_permission("course_subscriptions.redeem")
+            or current_user.has_permission("deskmenu.bookings.course_subscriptions.redeem")
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={

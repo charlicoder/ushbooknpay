@@ -266,14 +266,26 @@ def create_application() -> FastAPI:
     async def http_exception_handler(
         request: Request, exc: HTTPException
     ) -> JSONResponse:
+        if isinstance(exc.detail, dict):
+            err_code = exc.detail.get("code") or getattr(exc, "code", "HTTP_ERROR")
+            err_message = exc.detail.get("message") or "HTTP Exception"
+            err_detail = exc.detail
+        elif isinstance(exc.detail, str):
+            err_code = getattr(exc, "code", "HTTP_ERROR")
+            err_message = exc.detail
+            err_detail = None
+        else:
+            err_code = getattr(exc, "code", "HTTP_ERROR")
+            err_message = "HTTP Exception"
+            err_detail = exc.detail
         return JSONResponse(
             status_code=exc.status_code,
             content={
                 "success": False,
                 "error": {
-                    "code": getattr(exc, "code", "HTTP_ERROR"),
-                    "message": exc.detail if isinstance(exc.detail, str) else "HTTP Exception",
-                    "detail": exc.detail if not isinstance(exc.detail, str) else None,
+                    "code": err_code,
+                    "message": err_message,
+                    "detail": err_detail,
                 },
             },
             headers=exc.headers,
