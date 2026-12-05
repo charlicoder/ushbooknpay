@@ -15,6 +15,7 @@ from app.api.v1 import (
     payments,
     refunds,
     therapist_analytics,
+    analytics_internal,
     workforce_internal,
 )
 from app.course.api.router import (
@@ -38,6 +39,7 @@ api_router.include_router(bookings.router)
 api_router.include_router(customer_analytics.router)
 api_router.include_router(therapist_analytics.router)
 api_router.include_router(workforce_internal.router)
+api_router.include_router(analytics_internal.router)
 api_router.include_router(payments.router)
 api_router.include_router(refunds.router)
 api_router.include_router(payment_links_router)
