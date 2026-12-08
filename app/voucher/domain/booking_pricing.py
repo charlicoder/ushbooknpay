@@ -350,6 +350,7 @@ def apply_voucher_pricing_to_booking(
     service_entries: list[dict[str, Any]],
     addon_records: list[dict[str, Any]],
     extra_minutes: int = 0,
+    voucher_data: dict[str, Any] | None = None,
 ) -> VoucherBookingPricingResult:
     """
     Apply the GiftVoucher's stored service/addon/extra-time prices verbatim onto
@@ -393,86 +394,240 @@ def apply_voucher_pricing_to_booking(
             pkg_ext_orig = voucher_extra_fallback
             pkg_ext_disc = _ZERO
 
-        carrier_assigned = False
-        if sess_out is not None:
-            for sess in sess_out:
-                if not isinstance(sess, dict):
-                    continue
-                s_svcs = [sv for sv in (sess.get("services") or []) if isinstance(sv, dict)]
-                sess_svc_sum = _ZERO
-                for sv in s_svcs:
+        # Determine whether this booking is a PARTIAL redemption of a package voucher
+        # (either the first partial redemption or a subsequent redemption of a partially_redeemed voucher).
+        vd = voucher_data if isinstance(voucher_data, dict) else {}
+        prior_redemptions = [r for r in (getattr(voucher, "redemptions", None) or []) if isinstance(r, dict)]
+        prior_settled = sum((_dec(r.get("settled_amount")) for r in prior_redemptions), _ZERO)
+        is_partial_flag = bool(vd.get("is_partial"))
+        booked_sids = {
+            _norm_id(sv.get("service_id") or (sv.get("service_data") or {}).get("id"))
+            for sv in (
+                [
+                    sv
+                    for sess in (sess_out or [])
+                    if isinstance(sess, dict)
+                    for sv in (sess.get("services") or [])
+                    if isinstance(sv, dict)
+                ]
+                if sess_out is not None
+                else (svcs_out or [])
+            )
+            if isinstance(sv, dict) and (sv.get("service_id") or (sv.get("service_data") or {}).get("id"))
+        }
+        all_pkg_sids: set[str] = set()
+        for g in (vd.get("all_gifted_services") or []):
+            if isinstance(g, dict) and g.get("id"):
+                all_pkg_sids.add(_norm_id(g["id"]))
+        for ve in voucher_services_of(voucher):
+            if isinstance(ve, dict):
+                sd = ve.get("service_data") if isinstance(ve.get("service_data"), dict) else {}
+                for inc in (ve.get("included_services") or sd.get("included_services") or []):
+                    if isinstance(inc, dict) and (inc.get("id") or inc.get("service_id")):
+                        all_pkg_sids.add(_norm_id(inc.get("id") or inc.get("service_id")))
+        is_subset_of_pkg = bool(all_pkg_sids and booked_sids and len(booked_sids) < len(all_pkg_sids))
+        is_partial_pkg = is_partial_flag or is_subset_of_pkg or (len(prior_redemptions) > 0)
+
+        if is_partial_pkg:
+            # IFRS 15 partial package redemption:
+            # Price ONLY the booked component services and booked add-ons at their
+            # proportionally allocated prices (computed by package_rules.py), never stamping
+            # the full package price onto a single redeemed component.
+            disc_ratio = (pkg_eff / pkg_orig) if (pkg_orig > _ZERO and pkg_disc > _ZERO) else Decimal("1")
+            remaining_pkg_bal = max(_ZERO, (pkg_eff - prior_settled).quantize(_QUANT, rounding=ROUND_HALF_UP))
+            is_final_partial = (not is_partial_flag) and (prior_settled > _ZERO)
+
+            if sess_out is not None:
+                last_svc_ref: dict[str, Any] | None = None
+                last_sess_ref: dict[str, Any] | None = None
+                for sess in sess_out:
+                    if not isinstance(sess, dict):
+                        continue
+                    s_svcs = [sv for sv in (sess.get("services") or []) if isinstance(sv, dict)]
+                    sess_svc_sum = _ZERO
+                    for sv in s_svcs:
+                        orig_p = _dec(sv.get("base_price") or sv.get("component_price") or sv.get("price"))
+                        eff_p = (orig_p * disc_ratio).quantize(_QUANT, rounding=ROUND_HALF_UP) if disc_ratio != Decimal("1") else orig_p
+                        disc_p = max(_ZERO, (orig_p - eff_p).quantize(_QUANT, rounding=ROUND_HALF_UP))
+                        _write_service_prices(sv, eff=eff_p, orig=orig_p, disc=disc_p)
+                        sv["is_partial_package_redemption"] = True
+                        sv.pop("package_price", None)
+                        sess_svc_sum += eff_p
+                        total_svc_eff += eff_p
+                        total_disc += disc_p
+                        last_svc_ref = sv
+                        last_sess_ref = sess
+
+                    s_adds = [a for a in (sess.get("addons") or []) if isinstance(a, dict)]
+                    sess_add_sum = _ZERO
+                    for a in s_adds:
+                        orig_a = _dec(a.get("original_price") or a.get("price") or a.get("discounted_price"))
+                        eff_a = (orig_a * disc_ratio).quantize(_QUANT, rounding=ROUND_HALF_UP) if disc_ratio != Decimal("1") else orig_a
+                        disc_a = max(_ZERO, (orig_a - eff_a).quantize(_QUANT, rounding=ROUND_HALF_UP))
+                        _write_addon_prices(a, eff=eff_a, orig=orig_a, disc=disc_a)
+                        sess_add_sum += eff_a
+                        total_add_eff += eff_a
+                        total_disc += disc_a
+
+                    s_ext_mins = _int(sess.get("extra_minutes"))
+                    if s_ext_mins > 0:
+                        orig_ext = _dec(sess.get("original_extra_price") or sess.get("price_for_extra_minutes"))
+                        eff_ext = (orig_ext * disc_ratio).quantize(_QUANT, rounding=ROUND_HALF_UP) if disc_ratio != Decimal("1") else orig_ext
+                        disc_ext = max(_ZERO, (orig_ext - eff_ext).quantize(_QUANT, rounding=ROUND_HALF_UP))
+                        sess["price_for_extra_minutes"] = _money(eff_ext)
+                        sess["discounted_extra_price"] = _money(eff_ext)
+                        sess["original_extra_price"] = _money(orig_ext)
+                        sess["extra_discount_amount"] = _money(disc_ext)
+                        total_ext_eff += eff_ext
+                        total_disc += disc_ext
+                        s_ext_val = eff_ext
+                    else:
+                        s_ext_val = _ZERO
+                        sess["price_for_extra_minutes"] = "0.000"
+                        sess["discounted_extra_price"] = "0.000"
+                        sess["original_extra_price"] = "0.000"
+                        sess["extra_discount_amount"] = "0.000"
+
+                    sess["services_price"] = _money(sess_svc_sum)
+                    sess["addons_price"] = _money(sess_add_sum)
+                    sess["session_price"] = _money(sess_svc_sum + sess_add_sum + s_ext_val)
+                    sess["discounted_total_price"] = sess["session_price"]
+
+                # On final partial redemption, align total with exact remaining voucher balance
+                # so total settled across all bookings == pkg_eff with zero rounding drift.
+                curr_sum = (total_svc_eff + total_add_eff + total_ext_eff).quantize(_QUANT, rounding=ROUND_HALF_UP)
+                if is_final_partial and remaining_pkg_bal > _ZERO and curr_sum != remaining_pkg_bal and last_svc_ref is not None and last_sess_ref is not None:
+                    diff = (remaining_pkg_bal - curr_sum).quantize(_QUANT, rounding=ROUND_HALF_UP)
+                    new_sv_eff = max(_ZERO, (_dec(last_svc_ref.get("base_price")) + diff).quantize(_QUANT, rounding=ROUND_HALF_UP))
+                    new_sv_orig = max(new_sv_eff, _dec(last_svc_ref.get("original_base_price")))
+                    _write_service_prices(last_svc_ref, eff=new_sv_eff, orig=new_sv_orig, disc=max(_ZERO, new_sv_orig - new_sv_eff))
+                    total_svc_eff = max(_ZERO, (total_svc_eff + diff).quantize(_QUANT, rounding=ROUND_HALF_UP))
+                    new_sess_svcs = sum((_dec(x.get("base_price")) for x in (last_sess_ref.get("services") or []) if isinstance(x, dict)), _ZERO)
+                    new_sess_adds = _dec(last_sess_ref.get("addons_price"))
+                    new_sess_ext = _dec(last_sess_ref.get("price_for_extra_minutes"))
+                    last_sess_ref["services_price"] = _money(new_sess_svcs)
+                    last_sess_ref["session_price"] = _money(new_sess_svcs + new_sess_adds + new_sess_ext)
+                    last_sess_ref["discounted_total_price"] = last_sess_ref["session_price"]
+
+                svcs_out = [
+                    {**sv, "session_id": sess.get("session_id"), "position": idx}
+                    for idx, (sess, sv) in enumerate(
+                        (sess, sv)
+                        for sess in sess_out
+                        if isinstance(sess, dict)
+                        for sv in (sess.get("services") or [])
+                        if isinstance(sv, dict)
+                    )
+                ]
+                adds_out = [
+                    {**a, "session_id": sess.get("session_id")}
+                    for sess in sess_out
+                    if isinstance(sess, dict)
+                    for a in (sess.get("addons") or [])
+                    if isinstance(a, dict)
+                ]
+            else:
+                for sv in svcs_out:
+                    if not isinstance(sv, dict):
+                        continue
+                    orig_p = _dec(sv.get("base_price") or sv.get("component_price") or sv.get("price"))
+                    eff_p = (orig_p * disc_ratio).quantize(_QUANT, rounding=ROUND_HALF_UP) if disc_ratio != Decimal("1") else orig_p
+                    disc_p = max(_ZERO, (orig_p - eff_p).quantize(_QUANT, rounding=ROUND_HALF_UP))
+                    _write_service_prices(sv, eff=eff_p, orig=orig_p, disc=disc_p)
+                    sv["is_partial_package_redemption"] = True
+                    sv.pop("package_price", None)
+                    total_svc_eff += eff_p
+                    total_disc += disc_p
+                for a in adds_out:
+                    if not isinstance(a, dict):
+                        continue
+                    orig_a = _dec(a.get("original_price") or a.get("price") or a.get("discounted_price"))
+                    eff_a = (orig_a * disc_ratio).quantize(_QUANT, rounding=ROUND_HALF_UP) if disc_ratio != Decimal("1") else orig_a
+                    disc_a = max(_ZERO, (orig_a - eff_a).quantize(_QUANT, rounding=ROUND_HALF_UP))
+                    _write_addon_prices(a, eff=eff_a, orig=orig_a, disc=disc_a)
+                    total_add_eff += eff_a
+                    total_disc += disc_a
+        else:
+            carrier_assigned = False
+            if sess_out is not None:
+                for sess in sess_out:
+                    if not isinstance(sess, dict):
+                        continue
+                    s_svcs = [sv for sv in (sess.get("services") or []) if isinstance(sv, dict)]
+                    sess_svc_sum = _ZERO
+                    for sv in s_svcs:
+                        if not carrier_assigned:
+                            _write_service_prices(sv, eff=pkg_eff, orig=pkg_orig, disc=pkg_disc)
+                            sv["package_price"] = _money(pkg_eff)
+                            sess_svc_sum += pkg_eff
+                            total_svc_eff += pkg_eff
+                            total_disc += pkg_disc
+                            carrier_assigned = True
+                        else:
+                            _write_service_prices(sv, eff=_ZERO, orig=_ZERO, disc=_ZERO)
+                            if "package_price" in sv:
+                                sv["package_price"] = "0.000"
+
+                    for a in (sess.get("addons") or []):
+                        if isinstance(a, dict):
+                            _write_addon_prices(a, eff=_ZERO, orig=_ZERO, disc=_ZERO)
+
+                    s_ext_mins = _int(sess.get("extra_minutes"))
+                    if s_ext_mins > 0 and pkg_ext_eff > _ZERO:
+                        sess["price_for_extra_minutes"] = _money(pkg_ext_eff)
+                        sess["discounted_extra_price"] = _money(pkg_ext_eff)
+                        sess["original_extra_price"] = _money(pkg_ext_orig)
+                        sess["extra_discount_amount"] = _money(pkg_ext_disc)
+                        total_ext_eff += pkg_ext_eff
+                        total_disc += pkg_ext_disc
+                        s_ext_val = pkg_ext_eff
+                        pkg_ext_eff = _ZERO  # apply once
+                    else:
+                        s_ext_val = _ZERO
+                        sess["price_for_extra_minutes"] = "0.000"
+                        sess["discounted_extra_price"] = "0.000"
+                        sess["original_extra_price"] = "0.000"
+                        sess["extra_discount_amount"] = "0.000"
+
+                    sess["services_price"] = _money(sess_svc_sum)
+                    sess["addons_price"] = "0.000"
+                    sess["session_price"] = _money(sess_svc_sum + s_ext_val)
+                    sess["discounted_total_price"] = sess["session_price"]
+
+                # Sync top-level service_entries and addon_records from sessions
+                svcs_out = [
+                    {**sv, "session_id": sess.get("session_id"), "position": idx}
+                    for idx, (sess, sv) in enumerate(
+                        (sess, sv)
+                        for sess in sess_out
+                        if isinstance(sess, dict)
+                        for sv in (sess.get("services") or [])
+                        if isinstance(sv, dict)
+                    )
+                ]
+                adds_out = [
+                    {**a, "session_id": sess.get("session_id")}
+                    for sess in sess_out
+                    if isinstance(sess, dict)
+                    for a in (sess.get("addons") or [])
+                    if isinstance(a, dict)
+                ]
+            else:
+                for sv in svcs_out:
                     if not carrier_assigned:
                         _write_service_prices(sv, eff=pkg_eff, orig=pkg_orig, disc=pkg_disc)
                         sv["package_price"] = _money(pkg_eff)
-                        sess_svc_sum += pkg_eff
                         total_svc_eff += pkg_eff
                         total_disc += pkg_disc
                         carrier_assigned = True
                     else:
                         _write_service_prices(sv, eff=_ZERO, orig=_ZERO, disc=_ZERO)
-                        if "package_price" in sv:
-                            sv["package_price"] = "0.000"
-
-                for a in (sess.get("addons") or []):
+                for a in adds_out:
                     if isinstance(a, dict):
                         _write_addon_prices(a, eff=_ZERO, orig=_ZERO, disc=_ZERO)
-
-                s_ext_mins = _int(sess.get("extra_minutes"))
-                if s_ext_mins > 0 and pkg_ext_eff > _ZERO:
-                    sess["price_for_extra_minutes"] = _money(pkg_ext_eff)
-                    sess["discounted_extra_price"] = _money(pkg_ext_eff)
-                    sess["original_extra_price"] = _money(pkg_ext_orig)
-                    sess["extra_discount_amount"] = _money(pkg_ext_disc)
-                    total_ext_eff += pkg_ext_eff
+                if extra_minutes > 0 and pkg_ext_eff > _ZERO:
+                    total_ext_eff = pkg_ext_eff
                     total_disc += pkg_ext_disc
-                    s_ext_val = pkg_ext_eff
-                    pkg_ext_eff = _ZERO  # apply once
-                else:
-                    s_ext_val = _ZERO
-                    sess["price_for_extra_minutes"] = "0.000"
-                    sess["discounted_extra_price"] = "0.000"
-                    sess["original_extra_price"] = "0.000"
-                    sess["extra_discount_amount"] = "0.000"
-
-                sess["services_price"] = _money(sess_svc_sum)
-                sess["addons_price"] = "0.000"
-                sess["session_price"] = _money(sess_svc_sum + s_ext_val)
-                sess["discounted_total_price"] = sess["session_price"]
-
-            # Sync top-level service_entries and addon_records from sessions
-            svcs_out = [
-                {**sv, "session_id": sess.get("session_id"), "position": idx}
-                for idx, (sess, sv) in enumerate(
-                    (sess, sv)
-                    for sess in sess_out
-                    if isinstance(sess, dict)
-                    for sv in (sess.get("services") or [])
-                    if isinstance(sv, dict)
-                )
-            ]
-            adds_out = [
-                {**a, "session_id": sess.get("session_id")}
-                for sess in sess_out
-                if isinstance(sess, dict)
-                for a in (sess.get("addons") or [])
-                if isinstance(a, dict)
-            ]
-        else:
-            for sv in svcs_out:
-                if not carrier_assigned:
-                    _write_service_prices(sv, eff=pkg_eff, orig=pkg_orig, disc=pkg_disc)
-                    sv["package_price"] = _money(pkg_eff)
-                    total_svc_eff += pkg_eff
-                    total_disc += pkg_disc
-                    carrier_assigned = True
-                else:
-                    _write_service_prices(sv, eff=_ZERO, orig=_ZERO, disc=_ZERO)
-            for a in adds_out:
-                if isinstance(a, dict):
-                    _write_addon_prices(a, eff=_ZERO, orig=_ZERO, disc=_ZERO)
-            if extra_minutes > 0 and pkg_ext_eff > _ZERO:
-                total_ext_eff = pkg_ext_eff
-                total_disc += pkg_ext_disc
     else:
         # Regular (single or multi-service) voucher redemption
         if sess_out is not None:

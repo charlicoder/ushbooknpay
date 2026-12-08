@@ -998,8 +998,10 @@ async def create_payment(
     if booking:
         payment_meta_snapshot = {
             "payment_id": payment.payment_id or str(payment.id),
+            "payment_number": payment.payment_number,
             "transaction_id": payment.transaction_id,
             "invoice_id": payment.invoice_id,
+            "invoice_number": payment.invoice_number,
             "invoice_value": str(payment.invoice_value or payment.total_amount),
             "status": payment.status,
             "reference_id": payment.reference_id,
@@ -1022,10 +1024,39 @@ async def create_payment(
                     payment.invoice_number = confirmed_b.invoice_number
             except Exception as exc:
                 logger.warning("payment_auto_confirm_booking_notice", error=str(exc))
+        # Persist this invoice & payment record into booking.invoices JSONB
+        p_for_low = str(payment.payment_for or "").strip().lower()
+        p_src_low = str(payment.payment_source or "").strip().lower()
+        if not (p_for_low == "gift_voucher" and p_src_low != "gift_voucher_settlement"):
+            from app.booking.domain.invoices import upsert_booking_invoice
+            is_paid_p = str(payment.status or "").lower() in ("success", "paid")
+            inv_role = (
+                "voucher_redemption"
+                if p_src_low == "gift_voucher_settlement"
+                else ("additional_service" if p_src_low == "additional_service" else "standard")
+            )
+            upsert_booking_invoice(booking, {
+                "invoice_id": str(payment.invoice_id) if payment.invoice_id else None,
+                "invoice_number": payment.invoice_number or booking.invoice_number,
+                "invoice_role": inv_role,
+                "amount": float(payment.total_amount or 0),
+                "currency": payment.currency or booking.currency or "KWD",
+                "status": "paid" if is_paid_p else "pending",
+                "payment_id": str(payment.id),
+                "payment_number": payment.payment_number,
+                "payment_status": str(payment.status or "pending").lower(),
+                "payment_method": payment.payment_method,
+                "payment_provider": payment.payment_provider,
+                "transaction_id": payment.transaction_id or payment.reference_id,
+                "receipt_image": payment.receipt_image,
+                "created_at": payment.created_at.isoformat() if payment.created_at else None,
+                "paid_at": payment.paid_at.isoformat() if payment.paid_at else None,
+            })
+            await session.flush()
 
     logger.info("payment_record_created", payment_id=str(payment.id), status=payment.status)
 
-    if voucher_id:
+    if voucher_id and str(payment.payment_source or "").strip().lower() != "gift_voucher_settlement":
         from app.voucher.infrastructure.models import GiftVoucher
         v_res = await session.execute(select(GiftVoucher).where(GiftVoucher.id == voucher_id))
         v_record = v_res.scalar_one_or_none()

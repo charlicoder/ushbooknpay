@@ -252,6 +252,7 @@ async def _build_one_session(
         if is_home_service
         else primary_sd.get("price_for_extra_minutes")
     )
+    is_partial_package = any(bool(v.get("is_partial")) for v in (package_ctx or {}).values())
     return build_session(
         position=position,
         start=_start_of(item, appointment_date),
@@ -263,7 +264,7 @@ async def _build_one_session(
         addons=_enrich_addons(
             item.addons,
             db_arr,
-            is_package_session=is_package_session,
+            is_package_session=(is_package_session and not is_partial_package),
             preserve_client_prices=preserve_client_prices,
         ),
         extra_minutes=item.extra_minutes,
@@ -366,6 +367,7 @@ async def plan_sessions(
     package_price_override: Decimal | None = None,
     skip_room_check: bool = False,
     existing_sessions: list[dict[str, Any]] | None = None,
+    allow_partial_package: bool = False,
 ) -> SessionPlan:
     """
     Build + validate the stored sessions for a request.
@@ -383,6 +385,7 @@ async def plan_sessions(
             ushauth,
             items,
             allow_component_swap=bool(exclude_booking_id),
+            allow_partial_package=allow_partial_package,
             is_home_service=is_home_service,
         )
         built = await asyncio.gather(

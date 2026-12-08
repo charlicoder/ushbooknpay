@@ -37,7 +37,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.api.deps import AppSettings, CurrentUser, DBSession, OptionalUser, RedisClient, RequireAppToken
 from app.clients import ushauth as ushauth_client
@@ -893,7 +893,11 @@ async def list_all_vouchers(
             from app.payment.infrastructure.models import Payment
             res = await session.execute(
                 select(Payment.voucher_id, Payment.invoice_number, Payment.payment_number)
-                .where(Payment.voucher_id.in_(missing_ids))
+                .where(
+                    Payment.voucher_id.in_(missing_ids),
+                    or_(Payment.payment_source.is_(None), Payment.payment_source != "gift_voucher_settlement"),
+                    or_(Payment.payment_method.is_(None), Payment.payment_method != "gift_voucher"),
+                )
                 .order_by(Payment.created_at.desc())
             )
             p_rows = res.all() if hasattr(res, "all") else []
@@ -1071,7 +1075,11 @@ async def get_voucher_full(voucher_id: uuid.UUID, _: RequireAppToken, session: D
 
             res = await session.execute(
                 select(Payment.invoice_number, Payment.payment_number)
-                .where(Payment.voucher_id == voucher.id)
+                .where(
+                    Payment.voucher_id == voucher.id,
+                    or_(Payment.payment_source.is_(None), Payment.payment_source != "gift_voucher_settlement"),
+                    or_(Payment.payment_method.is_(None), Payment.payment_method != "gift_voucher"),
+                )
                 .order_by(Payment.created_at.desc())
                 .limit(1)
             )
@@ -1303,7 +1311,11 @@ async def admin_list_vouchers(
             from app.payment.infrastructure.models import Payment
             res = await session.execute(
                 select(Payment.voucher_id, Payment.invoice_number, Payment.payment_number)
-                .where(Payment.voucher_id.in_(missing_ids))
+                .where(
+                    Payment.voucher_id.in_(missing_ids),
+                    or_(Payment.payment_source.is_(None), Payment.payment_source != "gift_voucher_settlement"),
+                    or_(Payment.payment_method.is_(None), Payment.payment_method != "gift_voucher"),
+                )
                 .order_by(Payment.created_at.desc())
             )
             p_rows = res.all() if hasattr(res, "all") else []
@@ -2082,7 +2094,11 @@ async def get_voucher_detail(
             from app.payment.infrastructure.models import Payment
             res = await session.execute(
                 select(Payment.invoice_number, Payment.payment_number)
-                .where(Payment.voucher_id == voucher.id)
+                .where(
+                    Payment.voucher_id == voucher.id,
+                    or_(Payment.payment_source.is_(None), Payment.payment_source != "gift_voucher_settlement"),
+                    or_(Payment.payment_method.is_(None), Payment.payment_method != "gift_voucher"),
+                )
                 .order_by(Payment.created_at.desc())
                 .limit(1)
             )

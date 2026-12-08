@@ -360,6 +360,7 @@ def _booking_to_list_item(b: object) -> BookingListItem:
         created_by_user_data=getattr(b, "created_by_user_data", None) if isinstance(getattr(b, "created_by_user_data", None), dict) else None,
         created_by=_safe_str(getattr(b, "created_by_user", None) or getattr(b, "created_by", None)),
         invoice_number=_safe_str(getattr(b, "invoice_number", None)),
+        invoices=list(getattr(b, "_hydrated_invoices", None) or getattr(b, "invoices", None) or []),
         payment_number=_safe_str(getattr(b, "payment_number", None) or (b.payment_data or {}).get("payment_number")),
     )
 
@@ -484,6 +485,7 @@ def _booking_to_detail(booking: object) -> BookingDetailResponse:
         created_by_user_data=getattr(b, "created_by_user_data", None) if isinstance(getattr(b, "created_by_user_data", None), dict) else None,
         created_by=_safe_str(getattr(b, "created_by_user", None) or getattr(b, "created_by", None)),
         invoice_number=_safe_str(getattr(b, "invoice_number", None) or (b.payment_data or {}).get("invoice_number")),
+        invoices=list(getattr(b, "_hydrated_invoices", None) or getattr(b, "invoices", None) or []),
         invoice_id=_safe_str(getattr(b, "invoice_id", None) or (b.payment_data or {}).get("invoice_id")),
         payment_number=_safe_str(getattr(b, "payment_number", None) or (b.payment_data or {}).get("payment_number")),
         refund_number=_safe_str(getattr(b, "refund_number", None)),
@@ -719,6 +721,7 @@ async def create_booking(
                 check_availability=True,
                 branch_id=str(body.branch_id) if body.branch_id else None,
                 is_home_service=(booking_type_str in ("home_service", "home")),
+                allow_partial_package=bool(body.voucher_id),
             )
         except SessionValidationError as exc:
             raise HTTPException(
@@ -1303,6 +1306,7 @@ async def create_booking(
             service_entries=service_entries,
             addon_records=addon_records,
             extra_minutes=int(body.extra_minutes or 0),
+            voucher_data=body.voucher_data if isinstance(body.voucher_data, dict) else None,
         )
         sessions_for_booking = vp.sessions
         service_entries = vp.service_entries
@@ -1690,6 +1694,173 @@ async def create_booking(
                     pass
         except Exception as exc:
             logger.warning("auto_create_booking_invoice_failed", booking_id=str(booking.id), error=str(exc))
+        finally:
+            await ushanr_c.aclose()
+    elif is_voucher_redemption and body.voucher_id is not None and not is_loyalty:
+        # IFRS 15: Create a dedicated Booking Redemption Invoice in ushanr and settle it
+        # against the parent Gift Voucher Invoice (Dr 230000 Liability / Cr 120000 AR),
+        # plus a dedicated non-cash settlement Payment record in ushbooknpay.payments.
+        from app.integrations.ushanr_client import UshanrClient
+        from app.voucher.infrastructure.models import GiftVoucher
+        from app.payment.infrastructure.repository import generate_payment_number
+        from app.common.utils import utcnow
+
+        ushanr_c = UshanrClient()
+        try:
+            v_res = await booking_service._session.execute(
+                select(GiftVoucher).where(GiftVoucher.id == body.voucher_id)
+            )
+            voucher_obj = v_res.scalar_one_or_none()
+            cust_name = f"{customer_data.get('first_name', '')} {customer_data.get('last_name', '')}".strip()
+            v_number = getattr(voucher_obj, "voucher_number", None) if voucher_obj else None
+            v_inv_id = getattr(voucher_obj, "invoice_id", None) if voucher_obj else None
+
+            # Find original voucher payment reference (if any) for audit trail
+            vp_ref: str | None = None
+            try:
+                vp_row = (
+                    await booking_service._session.execute(
+                        select(Payment.payment_number)
+                        .where(Payment.voucher_id == body.voucher_id)
+                        .order_by(Payment.created_at.asc())
+                        .limit(1)
+                    )
+                ).first()
+                if vp_row and vp_row[0]:
+                    vp_ref = str(vp_row[0])
+            except Exception:
+                pass
+
+            stl_data = await ushanr_c.settle_booking_from_voucher(
+                booking=booking,
+                voucher_id=str(body.voucher_id),
+                voucher_number=v_number,
+                voucher_invoice_id=str(v_inv_id) if v_inv_id else None,
+                settlement_amount=Decimal(str(booking.total_amount or 0)),
+                customer_name=cust_name,
+                customer_phone=customer_data.get("phone_number", ""),
+                customer_email=customer_data.get("email", ""),
+            )
+            if stl_data and stl_data.get("booking_invoice_name"):
+                inv_num_res = str(stl_data["booking_invoice_name"])
+                inv_id_res = str(stl_data.get("booking_invoice_id") or "")
+                settled_amt = Decimal(str(stl_data.get("booking_invoice_total") or booking.total_amount or 0)).quantize(Decimal("0.001"))
+                vou_inv_name = str(stl_data.get("voucher_invoice_name") or "")
+                stl_pmt_name = str(stl_data.get("settlement_payment_name") or "")
+
+                booking.invoice_number = inv_num_res
+                # Create dedicated settlement Payment record for this booking (idempotent check)
+                existing_stl_pmt = (
+                    await booking_service._session.execute(
+                        select(Payment)
+                        .where(
+                            Payment.booking_id == booking.id,
+                            Payment.payment_method == "gift_voucher",
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if existing_stl_pmt is None:
+                    pmt_num = await generate_payment_number(booking_service._session)
+                    stl_payment = Payment(
+                        payment_number=pmt_num,
+                        invoice_number=inv_num_res,
+                        invoice_id=inv_id_res or None,
+                        customer_id=booking.customer_id,
+                        customer_data=customer_data or {},
+                        booking_id=booking.id,
+                        voucher_id=body.voucher_id,
+                        voucher_number=v_number,
+                        payment_for=booking_type_str or "branch_service",
+                        payment_provider="gift_voucher",
+                        payment_provider_group="gift_voucher",
+                        payment_source="gift_voucher_settlement",
+                        payment_method="gift_voucher",
+                        payment_through="gift_voucher",
+                        status="success",
+                        paid_at=utcnow(),
+                        total_amount=settled_amt,
+                        total_duration=int(booking.duration_minutes or 0),
+                        currency=booking.currency or "KWD",
+                        reference_id=vp_ref or vou_inv_name or v_number,
+                        payment_data={
+                            "is_voucher_settlement": True,
+                            "notes": f"Settled via Gift Voucher {v_number or body.voucher_id} (Voucher Invoice {vou_inv_name}, Settlement {stl_pmt_name})",
+                            "voucher_id": str(body.voucher_id),
+                            "voucher_number": v_number,
+                            "voucher_invoice_id": str(stl_data.get("voucher_invoice_id") or ""),
+                            "voucher_invoice_name": vou_inv_name,
+                            "voucher_payment_number": vp_ref,
+                            "ushanr_settlement_id": str(stl_data.get("settlement_id") or ""),
+                            "ushanr_settlement_payment_name": stl_pmt_name,
+                            "voucher_amount_settled": float(stl_data.get("voucher_amount_settled") or 0),
+                            "voucher_amount_remaining": float(stl_data.get("voucher_amount_remaining") or 0),
+                            "voucher_settlement_status": stl_data.get("voucher_settlement_status"),
+                        },
+                    )
+                    booking_service._session.add(stl_payment)
+                    await booking_service._session.flush()
+                    stl_pmt_id_str = str(stl_payment.id)
+                else:
+                    pmt_num = existing_stl_pmt.payment_number
+                    stl_pmt_id_str = str(existing_stl_pmt.id)
+
+                # Overwrite booking.payment_data so the booking displays its OWN new
+                # invoice & payment numbers (with voucher invoice/payment kept as settlement ref)
+                existing_pdata = dict(booking.payment_data) if isinstance(booking.payment_data, dict) else {}
+                existing_pdata.update({
+                    "invoice_number": inv_num_res,
+                    "invoice_id": inv_id_res or None,
+                    "payment_number": pmt_num,
+                    "payment_id": stl_pmt_id_str,
+                    "is_voucher_settlement": True,
+                    "settled_from_voucher_invoice": vou_inv_name or None,
+                    "settled_from_voucher_payment": vp_ref or None,
+                })
+                booking.payment_data = existing_pdata
+                from app.booking.domain.invoices import upsert_booking_invoice
+                upsert_booking_invoice(booking, {
+                    "invoice_id": inv_id_res or None,
+                    "invoice_number": inv_num_res,
+                    "invoice_role": "voucher_redemption",
+                    "amount": float(settled_amt),
+                    "currency": booking.currency or "KWD",
+                    "status": "paid",
+                    "payment_id": stl_pmt_id_str,
+                    "payment_number": pmt_num,
+                    "payment_status": "success",
+                    "payment_method": "gift_voucher",
+                    "payment_provider": "gift_voucher",
+                    "payment_through": "gift_voucher",
+                    "settled_from_voucher_invoice": vou_inv_name or None,
+                    "settled_from_voucher_payment": vp_ref or None,
+                    "created_at": utcnow().isoformat(),
+                    "paid_at": utcnow().isoformat(),
+                })
+
+                # Record invoice & settlement reference on voucher.redemptions if present
+                if voucher_obj is not None and isinstance(voucher_obj.redemptions, list):
+                    updated_reds = []
+                    for r_item in voucher_obj.redemptions:
+                        if isinstance(r_item, dict) and str(r_item.get("booking_id") or "") == str(booking.id):
+                            r_copy = dict(r_item)
+                            r_copy["invoice_id"] = inv_id_res
+                            r_copy["invoice_number"] = inv_num_res
+                            r_copy["settlement_payment_number"] = pmt_num
+                            r_copy["settled_amount"] = f"{settled_amt:.3f}"
+                            updated_reds.append(r_copy)
+                        else:
+                            updated_reds.append(r_item)
+                    voucher_obj.redemptions = updated_reds
+
+                await booking_service._session.commit()
+        except Exception as exc:
+            logger.warning(
+                "voucher_booking_settlement_failed",
+                booking_id=str(booking.id),
+                voucher_id=str(body.voucher_id),
+                error=str(exc),
+            )
         finally:
             await ushanr_c.aclose()
     elif inv_num_res and not is_loyalty:
@@ -2278,6 +2449,29 @@ async def update_booking(
     was_parked = str(booking.status or "").lower() == BookingStatus.PARKED.value
     parked_time_changed = True  # refined below when sessions are supplied
 
+    # Snapshot pre-update paid status, add-ons, and extra minutes so we can
+    # auto-generate a new supplementary invoice + payment if extra add-ons / extra minutes
+    # are added to an already-paid booking.
+    prev_is_paid_booking = (
+        str(getattr(booking, "payment_status", "") or "").strip().lower() in ("success", "paid")
+        or str(getattr(booking, "payment_type", "") or "").strip().lower() == "gift_voucher"
+    )
+    prev_addon_ids: set[str] = set()
+    for _pa in (getattr(booking, "addons", None) or []):
+        if isinstance(_pa, dict):
+            _aid = str(_pa.get("addon_id") or _pa.get("id") or "").strip().lower()
+            if _aid:
+                prev_addon_ids.add(_aid)
+    for _ps in (getattr(booking, "sessions", None) or []):
+        if isinstance(_ps, dict):
+            for _pa in (_ps.get("addons") or []):
+                if isinstance(_pa, dict):
+                    _aid = str(_pa.get("addon_id") or _pa.get("id") or "").strip().lower()
+                    if _aid:
+                        prev_addon_ids.add(_aid)
+    prev_extra_minutes = int(getattr(booking, "extra_minutes", 0) or 0)
+    prev_extra_price = Decimal(str(getattr(booking, "price_for_extra_minutes", 0) or 0)).quantize(Decimal("0.001"))
+
     is_completed = str(getattr(booking, "status", "") or "").lower() == BookingStatus.COMPLETED.value
     therapist_changing = (
         body.therapist_id is not None
@@ -2378,6 +2572,7 @@ async def update_booking(
                 exclude_booking_id=str(booking_id),
                 is_home_service=(str(getattr(booking, "booking_type", "") or "").lower() in ("home_service", "home")),
                 existing_sessions=get_booking_sessions(booking),
+                allow_partial_package=bool(getattr(booking, "voucher_id", None)),
             )
             if was_parked:
                 # Parked bookings hold no slot. Only a real change of the session start times
@@ -2423,6 +2618,11 @@ async def update_booking(
                         service_entries=new_service_entries,
                         addon_records=list(getattr(booking, "addons", None) or []),
                         extra_minutes=int(body.extra_minutes or getattr(booking, "extra_minutes", 0) or 0),
+                        voucher_data=(
+                            body.voucher_data
+                            if isinstance(body.voucher_data, dict)
+                            else (getattr(booking, "voucher_data", None) if isinstance(getattr(booking, "voucher_data", None), dict) else None)
+                        ),
                     )
                     if _upd_vp.sessions is not None:
                         _upd_session_plan.sessions = _upd_vp.sessions
@@ -2446,6 +2646,23 @@ async def update_booking(
         body.sessions or body.appointment_start or (body.appointment_date and body.appointment_time)
     ):
         _effective_status = BookingStatus.CONFIRMED
+
+    # Authoritative total_amount when sessions are updated: prevent double-counting
+    # of add-ons / extra minutes by deriving directly from the planned sessions.
+    _effective_total_amount = body.total_amount or body.total_price
+    if _upd_session_plan is not None and _upd_session_plan.sessions:
+        try:
+            _sess_sum = sum(
+                (Decimal(str(s.get("session_price") or 0)) for s in _upd_session_plan.sessions),
+                Decimal("0.000"),
+            )
+            _disc = Decimal(str(getattr(booking, "discount", 0) or 0))
+            _tax = Decimal(str(getattr(booking, "tax", 0) or 0))
+            _fees = Decimal(str(getattr(booking, "fees", 0) or 0))
+            if _sess_sum > Decimal("0.000"):
+                _effective_total_amount = max(Decimal("0.000"), (_sess_sum - _disc + _tax + _fees)).quantize(Decimal("0.001"))
+        except Exception:
+            pass
 
     updated = await booking_service.update_booking(
         booking_id=booking_id,
@@ -2495,7 +2712,7 @@ async def update_booking(
         addons_duration=body.addons_duration,
         price_for_extra_minutes=body.price_for_extra_minutes or body.extra_price,
         total_duration=body.total_duration,
-        total_amount=body.total_amount or body.total_price,
+        total_amount=_effective_total_amount,
         sessions=_upd_session_plan.sessions if _upd_session_plan is not None else None,
     )
 
@@ -2504,6 +2721,229 @@ async def update_booking(
         pdata["payment_number"] = body.payment_number
         updated.payment_data = pdata
         await booking_service._session.commit()
+
+    # ── Auto-create supplementary invoice & payment if newly added add-ons / extra minutes
+    #    were added to an already-paid booking ────────────────────────────────────────────
+    if prev_is_paid_booking:
+        try:
+            from app.integrations.ushanr_client import UshanrClient
+            from app.payment.infrastructure.repository import generate_payment_number
+            from app.common.utils import utcnow
+
+            # Collect newly added add-ons (not present before this update)
+            new_addons_by_id: dict[str, dict[str, Any]] = {}
+            cand_addons: list[Any] = []
+            if body.addons or body.selected_addons:
+                cand_addons.extend(body.addons or body.selected_addons or [])
+            if body.sessions:
+                for _bs in body.sessions:
+                    _bs_addons = getattr(_bs, "addons", None) if not isinstance(_bs, dict) else _bs.get("addons")
+                    if _bs_addons:
+                        cand_addons.extend(_bs_addons)
+            for _ca in cand_addons:
+                if isinstance(_ca, dict):
+                    _aid = str(_ca.get("addon_id") or _ca.get("id") or "").strip().lower()
+                    _aname = str(_ca.get("name") or _ca.get("addon_name") or "Add-on").strip()
+                    _aprice = Decimal(str(_ca.get("price") or _ca.get("base_price") or 0)).quantize(Decimal("0.001"))
+                    _adur = int(_ca.get("duration_minutes") or _ca.get("duration") or 0)
+                else:
+                    _aid = str(getattr(_ca, "addon_id", None) or getattr(_ca, "id", None) or "").strip().lower()
+                    _aname = str(getattr(_ca, "name", None) or "Add-on").strip()
+                    _aprice = Decimal(str(getattr(_ca, "price", 0) or 0)).quantize(Decimal("0.001"))
+                    _adur = int(getattr(_ca, "duration_minutes", 0) or 0)
+                if _aid and _aid not in prev_addon_ids and _aid not in new_addons_by_id and _aprice > Decimal("0.000"):
+                    new_addons_by_id[_aid] = {
+                        "addon_id": _aid,
+                        "name": _aname,
+                        "price": _aprice,
+                        "duration_minutes": _adur,
+                    }
+
+            new_extra_mins_total = int(body.extra_minutes if body.extra_minutes is not None else (getattr(updated, "extra_minutes", 0) or 0))
+            new_extra_price_total = Decimal(
+                str(
+                    (body.price_for_extra_minutes if body.price_for_extra_minutes is not None else body.extra_price)
+                    if (body.price_for_extra_minutes is not None or body.extra_price is not None)
+                    else (getattr(updated, "price_for_extra_minutes", 0) or 0)
+                )
+            ).quantize(Decimal("0.001"))
+            delta_extra_mins = max(0, new_extra_mins_total - prev_extra_minutes)
+            delta_extra_price = max(Decimal("0.000"), new_extra_price_total - prev_extra_price)
+
+            delta_lines: list[dict[str, Any]] = []
+            delta_total = Decimal("0.000")
+            delta_dur = 0
+            item_labels: list[str] = []
+
+            for ad in new_addons_by_id.values():
+                delta_lines.append({
+                    "name": f"Add-on: {ad['name']}",
+                    "quantity": 1.0,
+                    "unit_price": float(ad["price"]),
+                    "discount": 0.0,
+                })
+                delta_total += ad["price"]
+                delta_dur += ad["duration_minutes"]
+                item_labels.append(ad["name"])
+
+            if delta_extra_mins > 0 and delta_extra_price > Decimal("0.000"):
+                delta_lines.append({
+                    "name": f"Extra Minutes (+{delta_extra_mins} min)",
+                    "quantity": 1.0,
+                    "unit_price": float(delta_extra_price),
+                    "discount": 0.0,
+                })
+                delta_total += delta_extra_price
+                delta_dur += delta_extra_mins
+                item_labels.append(f"+{delta_extra_mins} min extra time")
+
+            if delta_lines and delta_total > Decimal("0.000"):
+                charge_id = str(uuid.uuid4())
+                cust_d = updated.customer_data or {}
+                cust_n = cust_d.get("name") or f"{cust_d.get('first_name', '')} {cust_d.get('last_name', '')}".strip()
+                notes_str = f"Added {', '.join(item_labels)} to Booking {updated.booking_number or updated.id}"
+
+                ushanr_c = UshanrClient()
+                sup_inv = None
+                try:
+                    sup_inv = await ushanr_c.create_booking_extra_service_invoice(
+                        booking=updated,
+                        charge_id=charge_id,
+                        lines=delta_lines,
+                        total_amount=delta_total,
+                        customer_name=cust_n,
+                        customer_phone=cust_d.get("phone_number") or cust_d.get("phone") or "",
+                        customer_email=cust_d.get("email") or "",
+                        notes=notes_str,
+                    )
+                finally:
+                    await ushanr_c.aclose()
+
+                sup_inv_id = (sup_inv or {}).get("invoice_id") or None
+                sup_inv_num = (sup_inv or {}).get("invoice_number") or None
+                pmt_num = await generate_payment_number(booking_service._session)
+                sup_pmt = Payment(
+                    payment_number=pmt_num,
+                    invoice_number=sup_inv_num,
+                    invoice_id=sup_inv_id,
+                    customer_id=updated.customer_id,
+                    customer_data=cust_d,
+                    booking_id=updated.id,
+                    payment_for=str(updated.booking_type or "branch_service"),
+                    payment_provider="desk",
+                    payment_provider_group="desk",
+                    payment_source="additional_service",
+                    payment_method="pending",
+                    status="pending",
+                    total_amount=delta_total,
+                    total_duration=delta_dur,
+                    currency=updated.currency or "KWD",
+                    reference_id=charge_id,
+                    payment_data={
+                        "charge_id": charge_id,
+                        "is_additional_service": True,
+                        "notes": notes_str,
+                        "items": delta_lines,
+                    },
+                )
+                booking_service._session.add(sup_pmt)
+                await booking_service._session.flush()
+
+                pdata_sup = dict(updated.payment_data) if isinstance(updated.payment_data, dict) else {}
+                sup_list = list(pdata_sup.get("supplementary_invoices") or [])
+                sup_list.append({
+                    "charge_id": charge_id,
+                    "invoice_id": sup_inv_id,
+                    "invoice_number": sup_inv_num,
+                    "payment_id": str(sup_pmt.id),
+                    "payment_number": pmt_num,
+                    "amount": float(delta_total),
+                    "status": "pending",
+                    "payment_status": "pending",
+                    "notes": notes_str,
+                    "items": delta_lines,
+                    "created_at": utcnow().isoformat(),
+                })
+                pdata_sup["supplementary_invoices"] = sup_list
+                updated.payment_data = pdata_sup
+                from app.booking.domain.invoices import upsert_booking_invoice
+                upsert_booking_invoice(updated, {
+                    "charge_id": charge_id,
+                    "invoice_id": sup_inv_id,
+                    "invoice_number": sup_inv_num,
+                    "invoice_role": "additional_service",
+                    "amount": float(delta_total),
+                    "currency": updated.currency or "KWD",
+                    "status": "pending",
+                    "payment_id": str(sup_pmt.id),
+                    "payment_number": pmt_num,
+                    "payment_status": "pending",
+                    "payment_method": "pending",
+                    "payment_provider": "desk",
+                    "notes": notes_str,
+                    "items": delta_lines,
+                    "created_at": utcnow().isoformat(),
+                })
+                # Ensure newly added paid add-ons keep their real price inside sessions (even on package bookings)
+                # and recompute booking.addon_price / price_for_extra_minutes / total_amount consistently.
+                if new_addons_by_id and isinstance(updated.sessions, list):
+                    patched_sessions = []
+                    for _s in updated.sessions:
+                        if not isinstance(_s, dict):
+                            patched_sessions.append(_s)
+                            continue
+                        _sc = dict(_s)
+                        _s_adds = []
+                        _s_add_sum = Decimal("0.000")
+                        for _sa in (_sc.get("addons") or []):
+                            if isinstance(_sa, dict):
+                                _sa_c = dict(_sa)
+                                _sa_id = str(_sa_c.get("addon_id") or _sa_c.get("id") or "").strip().lower()
+                                if _sa_id in new_addons_by_id:
+                                    _p = new_addons_by_id[_sa_id]["price"]
+                                    _sa_c["price"] = f"{_p:.3f}"
+                                    _sa_c["original_price"] = f"{_p:.3f}"
+                                    _sa_c["discounted_price"] = f"{_p:.3f}"
+                                _s_add_sum += Decimal(str(_sa_c.get("price") or 0)).quantize(Decimal("0.001"))
+                                _s_adds.append(_sa_c)
+                        _sc["addons"] = _s_adds
+                        _sc["addons_price"] = f"{_s_add_sum:.3f}"
+                        _s_svc_p = Decimal(str(_sc.get("services_price") or 0)).quantize(Decimal("0.001"))
+                        _s_ext_p = Decimal(str(_sc.get("price_for_extra_minutes") or 0)).quantize(Decimal("0.001"))
+                        _sc["session_price"] = f"{(_s_svc_p + _s_add_sum + _s_ext_p):.3f}"
+                        _sc["discounted_total_price"] = _sc["session_price"]
+                        patched_sessions.append(_sc)
+                    updated.sessions = patched_sessions
+
+                _recalc_addons_sum = sum(
+                    (
+                        Decimal(str(a.get("price") or 0)).quantize(Decimal("0.001"))
+                        for a in (updated.addons or [])
+                        if isinstance(a, dict)
+                    ),
+                    Decimal("0.000"),
+                )
+                updated.addon_price = _recalc_addons_sum
+                if new_extra_price_total > Decimal("0.000"):
+                    updated.price_for_extra_minutes = new_extra_price_total
+                _recalc_total = max(
+                    Decimal("0.000"),
+                    (
+                        Decimal(str(updated.arrangement_price or 0))
+                        + Decimal(str(updated.addon_price or 0))
+                        + Decimal(str(updated.price_for_extra_minutes or 0))
+                        - Decimal(str(updated.discount or 0))
+                    ).quantize(Decimal("0.001")),
+                )
+                updated.total_amount = _recalc_total
+                booking_service._session.add(updated)
+                await booking_service._session.commit()
+        except Exception as sup_exc:
+            logger.warning(
+                "supplementary_invoice_on_booking_update_failed",
+                booking_id=str(booking_id),
+                error=str(sup_exc),
+            )
 
 
     # ── Dispatch booking.updated SQS event to ushnotice ───────────────────
@@ -3064,6 +3504,458 @@ async def link_booking_invoice(
             "success": True,
             "booking_id": str(booking_id),
             "invoice_number": body.invoice_number,
+        }
+    )
+
+
+# ── Multi-Invoice & Additional Non-Voucher Services Endpoints ────────────────
+
+
+class AdditionalServiceItemIn(BaseModel):
+    service_id: uuid.UUID | None = None
+    service_name: str
+    price: Decimal
+    duration_minutes: int = 60
+    therapist_id: uuid.UUID | None = None
+    therapist_name: str | None = None
+    notes: str | None = None
+
+
+class AddAdditionalServicesRequest(BaseModel):
+    services: list[AdditionalServiceItemIn]
+    notes: str | None = None
+
+
+class PayAdditionalServiceRequest(BaseModel):
+    payment_method: str = "knet"
+    payment_provider: str = "knet_pos"
+    payment_gateway: str | None = None
+    transaction_reference: str | None = None
+    receipt_image: str | None = None
+    notes: str | None = None
+
+
+@router.get(
+    "/{booking_id}/invoices/",
+    summary="List all invoices & payments for a booking (voucher redemption + additional services)",
+    response_class=JSONResponse,
+)
+@router.get(
+    "/{booking_id}/invoices",
+    include_in_schema=False,
+    response_class=JSONResponse,
+)
+async def list_booking_invoices_endpoint(
+    booking_id: uuid.UUID,
+    current_user: CurrentUser,
+    session: DBSession,
+) -> JSONResponse:
+    """Return all invoices (from ushanr) and all Payment records (from ushbooknpay) for a booking."""
+    from app.booking.infrastructure.models import Booking
+    from app.integrations.ushanr_client import UshanrClient
+
+    b_res = await session.execute(select(Booking).where(Booking.id == booking_id))
+    booking = b_res.scalar_one_or_none()
+    if not booking:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found.")
+
+    # Fetch all local payments for this booking
+    p_res = await session.execute(
+        select(Payment)
+        .where(Payment.booking_id == booking_id)
+        .order_by(Payment.created_at.asc())
+    )
+    payments = p_res.scalars().all()
+    pmt_by_inv_num: dict[str, Payment] = {}
+    pmt_list = []
+    for p in payments:
+        if p.invoice_number:
+            pmt_by_inv_num[str(p.invoice_number)] = p
+        pdata = p.payment_data if isinstance(p.payment_data, dict) else {}
+        p_source = p.payment_source or ("gift_voucher_settlement" if pdata.get("is_voucher_settlement") else ("additional_service" if pdata.get("is_additional_service") else "standard"))
+        pmt_list.append(
+            {
+                "id": str(p.id),
+                "payment_number": p.payment_number,
+                "invoice_number": p.invoice_number,
+                "invoice_id": str(getattr(p, "invoice_id", None) or "") or None,
+                "payment_type": p_source,
+                "payment_method": p.payment_method,
+                "payment_provider": p.payment_provider,
+                "payment_status": p.status,
+                "total_amount": float(p.total_amount or 0),
+                "currency": p.currency or "KWD",
+                "reference_id": p.reference_id,
+                "notes": pdata.get("notes"),
+                "payment_data": p.payment_data,
+                "created_at": p.created_at.isoformat() if p.created_at else None,
+            }
+        )
+
+    # Fetch all invoices from ushanr
+    ushanr_c = UshanrClient()
+    try:
+        ushanr_invoices = await ushanr_c.list_booking_invoices(str(booking_id))
+    finally:
+        await ushanr_c.aclose()
+
+    # Merge local payment info onto each invoice (and include any pending local payments if ushanr was unreachable)
+    seen_inv_nums: set[str] = set()
+    merged_invoices: list[dict[str, Any]] = []
+    for inv in ushanr_invoices:
+        inv_num = str(inv.get("invoice_name") or "")
+        seen_inv_nums.add(inv_num)
+        linked_pmt = pmt_by_inv_num.get(inv_num)
+        merged_invoices.append(
+            {
+                **inv,
+                "payment_id": str(linked_pmt.id) if linked_pmt else None,
+                "payment_number": linked_pmt.payment_number if linked_pmt else None,
+                "payment_status": linked_pmt.status if linked_pmt else ("success" if inv.get("state") == "paid" else "pending"),
+                "payment_method": linked_pmt.payment_method if linked_pmt else None,
+            }
+        )
+
+    for p in payments:
+        if p.invoice_number and str(p.invoice_number) in seen_inv_nums:
+            continue
+        pdata = p.payment_data if isinstance(p.payment_data, dict) else {}
+        p_source = p.payment_source or ("gift_voucher_settlement" if pdata.get("is_voucher_settlement") else ("additional_service" if pdata.get("is_additional_service") else "standard"))
+        is_p_paid = str(p.status or "").lower() in ("success", "paid")
+        merged_invoices.append(
+            {
+                "invoice_id": str(getattr(p, "invoice_id", None) or "") or None,
+                "invoice_name": p.invoice_number,
+                "invoice_role": "voucher_redemption" if p_source == "gift_voucher_settlement" else ("additional_service" if p_source == "additional_service" else "standard"),
+                "state": "paid" if is_p_paid else "posted",
+                "amount_total": float(p.total_amount or 0),
+                "amount_paid": float(p.total_amount or 0) if is_p_paid else 0.0,
+                "amount_residual": 0.0 if is_p_paid else float(p.total_amount or 0),
+                "currency_code": p.currency or "KWD",
+                "notes": pdata.get("notes"),
+                "payment_id": str(p.id),
+                "payment_number": p.payment_number,
+                "payment_status": p.status,
+                "payment_method": p.payment_method,
+            }
+        )
+
+    return JSONResponse(
+        content={
+            "success": True,
+            "booking_id": str(booking_id),
+            "invoices": merged_invoices,
+            "payments": pmt_list,
+        }
+    )
+
+
+@router.post(
+    "/{booking_id}/additional-services/",
+    summary="Add non-voucher extra service(s) to a booking and create a new pending invoice & payment",
+    status_code=status.HTTP_201_CREATED,
+    response_class=JSONResponse,
+)
+@router.post(
+    "/{booking_id}/additional-services",
+    include_in_schema=False,
+    status_code=status.HTTP_201_CREATED,
+    response_class=JSONResponse,
+)
+async def add_additional_services_to_booking(
+    booking_id: uuid.UUID,
+    body: AddAdditionalServicesRequest,
+    current_user: CurrentUser,
+    session: DBSession,
+) -> JSONResponse:
+    """
+    Add extra service(s) not included in a gift voucher (or added mid-visit on any booking).
+    Creates a new supplementary invoice (state='posted' / pending payment) in ushanr and
+    a new pending Payment record in ushbooknpay. Per-service payment gate: the added service
+    is marked payment_status='pending' until paid.
+    """
+    from app.booking.infrastructure.models import Booking
+    from app.integrations.ushanr_client import UshanrClient
+    from app.payment.infrastructure.repository import generate_payment_number
+
+    if not body.services:
+        raise HTTPException(status_code=400, detail="At least one service must be provided.")
+
+    b_res = await session.execute(select(Booking).where(Booking.id == booking_id))
+    booking = b_res.scalar_one_or_none()
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found.")
+    if str(booking.status or "").lower() in ("cancelled", "refunded", "no_show"):
+        raise HTTPException(status_code=400, detail="Cannot add services to a cancelled or refunded booking.")
+
+    charge_id = str(uuid.uuid4())
+    total_extra = Decimal("0.000")
+    total_extra_dur = 0
+    inv_lines: list[dict[str, Any]] = []
+    for item in body.services:
+        p = Decimal(str(item.price or 0)).quantize(Decimal("0.001"))
+        if p <= Decimal("0.000"):
+            raise HTTPException(status_code=400, detail=f"Price for '{item.service_name}' must be greater than 0.")
+        total_extra += p
+        total_extra_dur += max(int(item.duration_minutes or 0), 0)
+        inv_lines.append(
+            {
+                "name": item.service_name,
+                "quantity": 1.0,
+                "unit_price": float(p),
+                "discount": 0.0,
+            }
+        )
+
+    cust_data = booking.customer_data or {}
+    cust_name = (
+        cust_data.get("name")
+        or f"{cust_data.get('first_name', '')} {cust_data.get('last_name', '')}".strip()
+    )
+
+    # 1. Create supplementary unpaid (posted) invoice in ushanr
+    ushanr_c = UshanrClient()
+    inv_res = None
+    try:
+        inv_res = await ushanr_c.create_booking_extra_service_invoice(
+            booking=booking,
+            charge_id=charge_id,
+            lines=inv_lines,
+            total_amount=total_extra,
+            customer_name=cust_name,
+            customer_phone=cust_data.get("phone_number") or cust_data.get("phone") or "",
+            customer_email=cust_data.get("email") or "",
+            notes=body.notes or f"Additional service(s) for Booking {booking.booking_number or booking.id}",
+        )
+    finally:
+        await ushanr_c.aclose()
+
+    inv_id = (inv_res or {}).get("invoice_id") or None
+    inv_num = (inv_res or {}).get("invoice_number") or None
+
+    # 2. Create pending Payment record in ushbooknpay.payments
+    pmt_num = await generate_payment_number(session)
+    extra_pmt = Payment(
+        payment_number=pmt_num,
+        invoice_number=inv_num,
+        invoice_id=inv_id,
+        customer_id=booking.customer_id,
+        customer_data=cust_data,
+        booking_id=booking.id,
+        payment_for=str(booking.booking_type or "branch_service"),
+        payment_provider="desk",
+        payment_provider_group="desk",
+        payment_source="additional_service",
+        payment_method="pending",
+        status="pending",
+        total_amount=total_extra,
+        total_duration=total_extra_dur,
+        currency=booking.currency or "KWD",
+        reference_id=charge_id,
+        payment_data={
+            "charge_id": charge_id,
+            "is_additional_service": True,
+            "notes": body.notes or f"Additional service(s) for Booking {booking.booking_number or booking.id}",
+            "services": [
+                {
+                    "service_id": str(s.service_id) if s.service_id else None,
+                    "service_name": s.service_name,
+                    "price": f"{Decimal(str(s.price)).quantize(Decimal('0.001')):.3f}",
+                    "duration_minutes": s.duration_minutes,
+                }
+                for s in body.services
+            ],
+        },
+    )
+    session.add(extra_pmt)
+    await session.flush()
+
+    # 3. Append additional service items to booking.services (per-service pending gate)
+    existing_services = list(booking.services or []) if isinstance(booking.services, list) else []
+    base_pos = len(existing_services)
+    for idx, item in enumerate(body.services):
+        p = Decimal(str(item.price)).quantize(Decimal("0.001"))
+        existing_services.append(
+            {
+                "service_id": str(item.service_id) if item.service_id else None,
+                "service_data": {
+                    "id": str(item.service_id) if item.service_id else None,
+                    "name": item.service_name,
+                    "price": f"{p:.3f}",
+                    "base_price": f"{p:.3f}",
+                    "discounted_price": f"{p:.3f}",
+                    "duration_minutes": item.duration_minutes,
+                },
+                "therapist_id": str(item.therapist_id) if item.therapist_id else None,
+                "therapist_name": item.therapist_name,
+                "position": base_pos + idx,
+                "billing_type": "additional_service",
+                "payment_status": "pending",
+                "charge_id": charge_id,
+                "charge_payment_id": str(extra_pmt.id),
+                "payment_number": pmt_num,
+                "invoice_id": inv_id,
+                "invoice_number": inv_num,
+                "notes": item.notes,
+            }
+        )
+    booking.services = existing_services
+    booking.total_amount = (Decimal(str(booking.total_amount or 0)) + total_extra).quantize(Decimal("0.001"))
+    session.add(booking)
+    await session.commit()
+
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "success": True,
+            "data": {
+                "booking_id": str(booking.id),
+                "charge_id": charge_id,
+                "invoice_id": inv_id,
+                "invoice_number": inv_num,
+                "invoice_state": (inv_res or {}).get("state", "posted"),
+                "payment_id": str(extra_pmt.id),
+                "payment_number": pmt_num,
+                "payment_status": "pending",
+                "amount": float(total_extra),
+                "currency": booking.currency or "KWD",
+                "booking_total_amount": float(booking.total_amount),
+            },
+        },
+    )
+
+
+@router.post(
+    "/{booking_id}/additional-services/{payment_id}/pay/",
+    summary="Mark a supplementary additional-service invoice & payment as paid, unlocking the service",
+    response_class=JSONResponse,
+)
+@router.post(
+    "/{booking_id}/additional-services/{payment_id}/pay",
+    include_in_schema=False,
+    response_class=JSONResponse,
+)
+async def pay_additional_service_invoice(
+    booking_id: uuid.UUID,
+    payment_id: uuid.UUID,
+    body: PayAdditionalServiceRequest,
+    current_user: CurrentUser,
+    session: DBSession,
+) -> JSONResponse:
+    from app.booking.infrastructure.models import Booking
+    from app.integrations.ushanr_client import UshanrClient
+    from app.common.utils import utcnow
+
+    p_res = await session.execute(
+        select(Payment).where(Payment.id == payment_id, Payment.booking_id == booking_id)
+    )
+    pmt = p_res.scalar_one_or_none()
+    if not pmt:
+        raise HTTPException(status_code=404, detail="Supplementary payment record not found for booking.")
+
+    b_res = await session.execute(select(Booking).where(Booking.id == booking_id))
+    booking = b_res.scalar_one_or_none()
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found.")
+
+    pmt.status = "success"
+    pmt.paid_at = utcnow()
+    pmt.payment_method = body.payment_method
+    pmt.payment_provider = body.payment_provider
+    pmt.payment_through = str(body.payment_method or body.payment_provider or "desk").strip()[:20]
+    if body.payment_gateway:
+        pmt.payment_gateway = body.payment_gateway
+    if body.transaction_reference:
+        pmt.transaction_id = body.transaction_reference
+        pmt.reference_id = body.transaction_reference
+    if body.receipt_image:
+        pmt.receipt_image = body.receipt_image
+    if body.notes:
+        pdata_cur = dict(pmt.payment_data) if isinstance(pmt.payment_data, dict) else {}
+        pdata_cur["notes"] = body.notes
+        pmt.payment_data = pdata_cur
+    session.add(pmt)
+
+    # Unlock the matching additional_service items on booking.services
+    if isinstance(booking.services, list):
+        updated_svcs = []
+        for s in booking.services:
+            if isinstance(s, dict) and str(s.get("charge_payment_id") or "") == str(payment_id):
+                s_copy = dict(s)
+                s_copy["payment_status"] = "paid"
+                updated_svcs.append(s_copy)
+            else:
+                updated_svcs.append(s)
+        booking.services = updated_svcs
+        session.add(booking)
+
+    # Mark matching entry inside booking.payment_data["supplementary_invoices"] as paid
+    if isinstance(booking.payment_data, dict) and isinstance(booking.payment_data.get("supplementary_invoices"), list):
+        pdata_b = dict(booking.payment_data)
+        new_sups = []
+        for sup in pdata_b["supplementary_invoices"]:
+            if isinstance(sup, dict) and str(sup.get("payment_id") or "") == str(payment_id):
+                sup_copy = dict(sup)
+                sup_copy["status"] = "paid"
+                sup_copy["payment_status"] = "success"
+                sup_copy["payment_method"] = body.payment_method
+                sup_copy["payment_provider"] = body.payment_provider
+                if body.transaction_reference:
+                    sup_copy["transaction_id"] = body.transaction_reference
+                if body.receipt_image:
+                    sup_copy["receipt_image"] = body.receipt_image
+                sup_copy["paid_at"] = utcnow().isoformat()
+                new_sups.append(sup_copy)
+            else:
+                new_sups.append(sup)
+        pdata_b["supplementary_invoices"] = new_sups
+        booking.payment_data = pdata_b
+        session.add(booking)
+
+    # Also update booking.invoices JSONB entry for this payment_id
+    from app.booking.domain.invoices import upsert_booking_invoice
+    upsert_booking_invoice(booking, {
+        "invoice_id": str(pmt.invoice_id) if getattr(pmt, "invoice_id", None) else None,
+        "invoice_number": pmt.invoice_number,
+        "payment_id": str(pmt.id),
+        "payment_number": pmt.payment_number,
+        "status": "paid",
+        "payment_status": "success",
+        "payment_method": body.payment_method,
+        "payment_provider": body.payment_provider,
+        "payment_through": pmt.payment_through,
+        "transaction_id": body.transaction_reference or pmt.transaction_id,
+        "receipt_image": body.receipt_image or pmt.receipt_image,
+        "paid_at": utcnow().isoformat(),
+    })
+    session.add(booking)
+
+    # Mark supplementary invoice paid in ushanr
+    ushanr_marked = False
+    if pmt.invoice_id or pmt.invoice_number:
+        ushanr_c = UshanrClient()
+        try:
+            ushanr_marked = await ushanr_c.mark_invoice_paid(
+                invoice_id=str(pmt.invoice_id) if getattr(pmt, "invoice_id", None) else None,
+                invoice_name=pmt.invoice_number,
+                amount_paid=pmt.total_amount,
+                payment_id=str(pmt.id),
+            )
+        finally:
+            await ushanr_c.aclose()
+
+    await session.commit()
+    return JSONResponse(
+        content={
+            "success": True,
+            "data": {
+                "booking_id": str(booking_id),
+                "payment_id": str(pmt.id),
+                "payment_number": pmt.payment_number,
+                "payment_status": pmt.status,
+                "invoice_number": pmt.invoice_number,
+                "ushanr_invoice_paid": ushanr_marked,
+            },
         }
     )
 

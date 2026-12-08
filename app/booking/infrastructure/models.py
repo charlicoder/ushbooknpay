@@ -80,10 +80,14 @@ class Booking(Base):
     )
 
     # ── Invoice Number ────────────────────────────────────────────────────
-    # Invoice number from the ushanr invoice record for this booking (e.g. INV/2026/10/00001)
+    # Primary invoice number from ushanr (legacy scalar kept for backward compatibility)
     invoice_number: Mapped[str | None] = mapped_column(
         String(100), nullable=True, index=True, default=None
     )
+    # Multi-invoice ledger on the booking: primary invoice + voucher redemption +
+    # any supplementary add-on / extra-minute / additional-service invoices,
+    # each paired with its own dedicated payment record.
+    invoices: Mapped[list | None] = mapped_column(JSONB, nullable=True, default=list)
 
     # ── Customer Reference & Snapshot ─────────────────────────────────────
     customer_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)

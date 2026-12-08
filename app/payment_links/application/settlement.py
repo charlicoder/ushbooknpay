@@ -281,8 +281,110 @@ class PaymentSettlementService:
         ).scalar_one_or_none()
         if booking is None:
             raise ValidationError("Booking no longer exists.")
-        if booking.status in _NOT_PAYABLE_BOOKING:
-            raise BookingStateError(f"Booking is {booking.status}.")
+
+        # Check whether this payment link is for a supplementary (additional_service) invoice
+        link_meta = link.meta if isinstance(link.meta, dict) else {}
+        supp_pmt_id_str = link_meta.get("supplementary_payment_id")
+        supp_payment: Payment | None = None
+        if link_meta.get("is_supplementary") and supp_pmt_id_str:
+            try:
+                supp_payment = (
+                    await self._session.execute(
+                        select(Payment).where(Payment.id == uuid.UUID(str(supp_pmt_id_str))).with_for_update()
+                    )
+                ).scalar_one_or_none()
+            except Exception:
+                supp_payment = None
+        if supp_payment is None and link.invoice_number:
+            supp_payment = (
+                await self._session.execute(
+                    select(Payment)
+                    .where(
+                        Payment.booking_id == booking.id,
+                        Payment.payment_source == "additional_service",
+                        Payment.invoice_number == link.invoice_number,
+                    )
+                    .limit(1)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+
+        if supp_payment is not None:
+            supp_payment.status = PaymentTransactionStatus.SUCCESS.value
+            supp_payment.payment_id = link.gateway_payment_id or supp_payment.payment_id
+            supp_payment.transaction_id = link.transaction_id or supp_payment.transaction_id
+            supp_payment.track_id = link.track_id or supp_payment.track_id
+            supp_payment.reference_id = link.reference_id or supp_payment.reference_id
+            supp_payment.transaction_status = "SUCCESS"
+            supp_payment.paid_at = paid_at
+            supp_payment.payment_provider = link.provider_label
+            supp_payment.payment_provider_group = provider_group_for(link.gateway)
+            supp_payment.payment_gateway = link.gateway
+            supp_payment.payment_link_id = link.id
+            supp_payment.payment_method = link.payment_method or link.gateway or supp_payment.payment_method
+            supp_payment.payment_through = str(link.payment_method or link.gateway or "myfatoorah").strip()[:20]
+            supp_payment.payment_url = link.payment_url or supp_payment.payment_url
+            link.payment_row_id = supp_payment.id
+            await self._session.flush()
+
+            # Update booking.payment_data.supplementary_invoices & booking.invoices JSONB
+            pdata_b = dict(booking.payment_data) if isinstance(booking.payment_data, dict) else {}
+            sups = pdata_b.get("supplementary_invoices")
+            if isinstance(sups, list):
+                new_sups = []
+                for sup in sups:
+                    if isinstance(sup, dict) and str(sup.get("payment_id")) == str(supp_payment.id):
+                        sup_copy = dict(sup)
+                        sup_copy["status"] = "paid"
+                        sup_copy["payment_status"] = "success"
+                        sup_copy["payment_method"] = supp_payment.payment_method
+                        sup_copy["payment_provider"] = link.provider_label
+                        sup_copy["transaction_id"] = link.transaction_id or sup_copy.get("transaction_id")
+                        sup_copy["paid_at"] = paid_at.isoformat()
+                        new_sups.append(sup_copy)
+                    else:
+                        new_sups.append(sup)
+                pdata_b["supplementary_invoices"] = new_sups
+                booking.payment_data = pdata_b
+
+            from app.booking.domain.invoices import upsert_booking_invoice
+            upsert_booking_invoice(booking, {
+                "invoice_id": str(supp_payment.invoice_id) if getattr(supp_payment, "invoice_id", None) else link.invoice_id,
+                "invoice_number": supp_payment.invoice_number or link.invoice_number,
+                "invoice_role": "additional_service",
+                "amount": float(supp_payment.total_amount or link.amount or 0),
+                "currency": supp_payment.currency or link.currency or "KWD",
+                "status": "paid",
+                "payment_id": str(supp_payment.id),
+                "payment_number": supp_payment.payment_number,
+                "payment_status": "success",
+                "payment_method": supp_payment.payment_method,
+                "payment_provider": link.provider_label,
+                "payment_through": supp_payment.payment_through,
+                "payment_url": link.payment_url or supp_payment.payment_url,
+                "transaction_id": link.transaction_id or supp_payment.transaction_id,
+                "paid_at": paid_at.isoformat(),
+            })
+            await self._session.flush()
+
+            # Best-effort mark supplementary invoice paid in ushanr
+            if supp_payment.invoice_id:
+                try:
+                    from app.integrations.ushanr_client import UshanrClient
+                    uc = UshanrClient()
+                    try:
+                        await uc.mark_invoice_paid(
+                            invoice_id=str(supp_payment.invoice_id),
+                            amount=Decimal(str(supp_payment.total_amount or link.amount or 0)),
+                            payment_method=supp_payment.payment_method or link.gateway or "myfatoorah",
+                            payment_provider=link.provider_label or link.gateway or "MyFatoorah",
+                            transaction_reference=link.transaction_id or supp_payment.payment_number or "",
+                        )
+                    finally:
+                        await uc.aclose()
+                except Exception as exc:
+                    logger.warning("supplementary_link_ushanr_pay_failed", error=str(exc))
+            return
 
         old_status = booking.status
         if booking.status in {
@@ -406,6 +508,27 @@ class PaymentSettlementService:
                 **(booking.payment_data or {}),
                 "payment_number": payment.payment_number,
             }
+
+        # Persist invoice & payment record into booking.invoices JSONB
+        from app.booking.domain.invoices import upsert_booking_invoice
+        upsert_booking_invoice(booking, {
+            "invoice_id": link.invoice_id or (str(payment.invoice_id) if getattr(payment, "invoice_id", None) else None),
+            "invoice_number": link.invoice_number or payment.invoice_number or booking.invoice_number,
+            "invoice_role": "standard",
+            "amount": float(payment.total_amount or link.amount or 0),
+            "currency": payment.currency or link.currency or "KWD",
+            "status": "paid",
+            "payment_id": str(payment.id),
+            "payment_number": payment.payment_number,
+            "payment_status": "success",
+            "payment_method": payment.payment_method or link.payment_method,
+            "payment_provider": link.provider_label,
+            "payment_through": getattr(payment, "payment_through", None) or payment.payment_method or link.gateway,
+            "payment_url": link.payment_url or payment.payment_url,
+            "transaction_id": link.transaction_id or payment.transaction_id,
+            "created_at": payment.created_at.isoformat() if getattr(payment, "created_at", None) else paid_at.isoformat(),
+            "paid_at": paid_at.isoformat(),
+        })
 
         self._pending_events.append(
             PaymentLinkPaidEvent(

@@ -568,6 +568,250 @@ class UshanrClient:
             logger.warning("ushanr_create_credit_note_failed", error=str(exc))
             return None
 
+    async def settle_booking_from_voucher(
+        self,
+        *,
+        booking: Any,
+        voucher_id: str,
+        voucher_number: str | None = None,
+        voucher_invoice_id: str | None = None,
+        settlement_amount: Decimal | float | None = None,
+        customer_name: str = "",
+        customer_phone: str = "",
+        customer_email: str = "",
+        lines: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        IFRS 15: Create a Booking Redemption Invoice in ushanr and settle it against
+        the parent Gift Voucher Invoice (Dr 230000 Liability / Cr 120000 AR).
+        """
+        company_id = self._settings.USHANR_COMPANY_ID
+        journal_id = self._settings.USHANR_AR_JOURNAL_ID
+        revenue_acct = self._settings.USHANR_REVENUE_ACCOUNT_ID
+        addon_revenue_acct = getattr(self._settings, "USHANR_ADDON_REVENUE_ACCOUNT_ID", None) or revenue_acct
+        if not (company_id and journal_id):
+            return None
+
+        customer_id = str(getattr(booking, "customer_id", ""))
+        partner_id = await self.ensure_partner(
+            company_id=company_id,
+            external_id=customer_id,
+            name=customer_name,
+            phone=customer_phone,
+            email=customer_email,
+        )
+        if not partner_id:
+            return None
+
+        total_amount = Decimal(str(settlement_amount if settlement_amount is not None else getattr(booking, "total_amount", 0) or 0)).quantize(Decimal("0.001"))
+        booking_number = str(getattr(booking, "booking_number", None) or str(booking.id))
+        currency = getattr(booking, "currency", "KWD") or "KWD"
+
+        if not lines:
+            from app.booking.domain.services_snapshot import get_booking_services, entry_service_name
+            service_entries = get_booking_services(booking)
+            built_lines: list[dict[str, Any]] = []
+            if service_entries:
+                emitted_addons = 0
+                for entry in service_entries:
+                    sname = entry_service_name(entry) or "Spa Service"
+                    sprice = Decimal(str(entry.get("discounted_price") or entry.get("price") or entry.get("base_price") or 0)).quantize(Decimal("0.001"))
+                    built_lines.append({
+                        "account_id": revenue_acct,
+                        "name": sname,
+                        "quantity": 1.0,
+                        "unit_price": float(sprice),
+                        "discount": 0.0,
+                    })
+                    for ad in (entry.get("addons") or []):
+                        if isinstance(ad, dict):
+                            ap = Decimal(str(ad.get("discounted_price") or ad.get("price") or 0)).quantize(Decimal("0.001"))
+                            if ap > Decimal("0"):
+                                emitted_addons += 1
+                                built_lines.append({
+                                    "account_id": addon_revenue_acct,
+                                    "name": f"Add-on: {ad.get('name') or 'Add-on'}",
+                                    "quantity": 1.0,
+                                    "unit_price": float(ap),
+                                    "discount": 0.0,
+                                })
+                    ep = Decimal(str(entry.get("discounted_price_for_extra_time") or entry.get("price_for_extra_time") or 0)).quantize(Decimal("0.001"))
+                    if ep > Decimal("0"):
+                        built_lines.append({
+                            "account_id": addon_revenue_acct,
+                            "name": f"Extra Time ({entry.get('extra_time') or 0} min)",
+                            "quantity": 1.0,
+                            "unit_price": float(ep),
+                            "discount": 0.0,
+                        })
+                # Also include top-level booking.addons when addons are stored outside service_entries
+                # (e.g., package voucher partial redemptions like HOT STONE MASSAGE + JACUZZI).
+                if emitted_addons == 0:
+                    top_addons = getattr(booking, "addons", None)
+                    if not isinstance(top_addons, list) or not top_addons:
+                        top_addons = []
+                        for sess in (getattr(booking, "sessions", None) or []):
+                            if isinstance(sess, dict) and isinstance(sess.get("addons"), list):
+                                top_addons.extend(sess["addons"])
+                    for ad in top_addons:
+                        if isinstance(ad, dict):
+                            ap = Decimal(str(ad.get("discounted_price") or ad.get("price") or 0)).quantize(Decimal("0.001"))
+                            if ap > Decimal("0"):
+                                built_lines.append({
+                                    "account_id": addon_revenue_acct,
+                                    "name": f"Add-on: {ad.get('name') or 'Add-on'}",
+                                    "quantity": 1.0,
+                                    "unit_price": float(ap),
+                                    "discount": 0.0,
+                                })
+            if not built_lines:
+                built_lines.append({
+                    "account_id": revenue_acct,
+                    "name": f"Voucher Redemption — {booking_number}",
+                    "quantity": 1.0,
+                    "unit_price": float(total_amount),
+                    "discount": 0.0,
+                })
+            lines = built_lines
+
+        body = {
+            "company_id": company_id,
+            "partner_id": partner_id,
+            "journal_id": journal_id,
+            "invoice_date": local_now().date().isoformat(),
+            "booking_id": str(booking.id),
+            "booking_number": booking_number,
+            "voucher_id": str(voucher_id),
+            "voucher_number": voucher_number,
+            "voucher_invoice_id": voucher_invoice_id,
+            "currency_code": currency,
+            "settlement_amount": float(total_amount),
+            "notes": f"Booking {booking_number} — Settled from Gift Voucher {voucher_number or voucher_id}",
+            "lines": lines,
+        }
+        try:
+            resp = await self._client.post("/api/v1/internal/invoices/settle-from-voucher/", json=body)
+            if resp.status_code in (200, 201):
+                return resp.json()
+            logger.warning(
+                "ushanr_settle_booking_from_voucher_non_2xx",
+                booking_id=str(booking.id),
+                voucher_id=str(voucher_id),
+                status_code=resp.status_code,
+                detail=resp.text[:300],
+            )
+            return None
+        except Exception as exc:
+            logger.warning("ushanr_settle_booking_from_voucher_failed", booking_id=str(booking.id), error=str(exc))
+            return None
+
+    async def reverse_voucher_settlement(self, booking_id: str, reason: str = "Booking cancelled") -> dict[str, Any] | None:
+        """Reverse a voucher redemption settlement in ushanr when a booking is cancelled."""
+        try:
+            resp = await self._client.post(
+                "/api/v1/internal/invoices/reverse-voucher-settlement/",
+                json={"booking_id": str(booking_id), "reason": reason},
+            )
+            if resp.status_code in (200, 201):
+                return resp.json()
+            return None
+        except Exception as exc:
+            logger.warning("ushanr_reverse_voucher_settlement_failed", booking_id=str(booking_id), error=str(exc))
+            return None
+
+    async def create_booking_extra_service_invoice(
+        self,
+        *,
+        booking: Any,
+        charge_id: str,
+        lines: list[dict[str, Any]],
+        total_amount: Decimal,
+        customer_name: str = "",
+        customer_phone: str = "",
+        customer_email: str = "",
+        notes: str | None = None,
+    ) -> dict[str, str] | None:
+        """Create an unpaid (posted) supplementary invoice in ushanr for non-voucher extra services added to a booking."""
+        company_id = self._settings.USHANR_COMPANY_ID
+        journal_id = self._settings.USHANR_AR_JOURNAL_ID
+        revenue_acct = self._settings.USHANR_REVENUE_ACCOUNT_ID
+        addon_revenue_acct = getattr(self._settings, "USHANR_ADDON_REVENUE_ACCOUNT_ID", None) or revenue_acct
+        if not (company_id and journal_id):
+            return None
+
+        customer_id = str(getattr(booking, "customer_id", ""))
+        partner_id = await self.ensure_partner(
+            company_id=company_id,
+            external_id=customer_id,
+            name=customer_name,
+            phone=customer_phone,
+            email=customer_email,
+        )
+        if not partner_id:
+            return None
+
+        booking_number = str(getattr(booking, "booking_number", None) or str(booking.id))
+        currency = getattr(booking, "currency", "KWD") or "KWD"
+        norm_lines = [
+            {
+                "account_id": ln.get("account_id") or revenue_acct,
+                "name": ln.get("name") or "Additional Service",
+                "quantity": float(ln.get("quantity", 1.0)),
+                "unit_price": float(ln.get("unit_price", 0.0)),
+                "discount": float(ln.get("discount", 0.0)),
+            }
+            for ln in lines
+        ]
+        body = {
+            "company_id": company_id,
+            "partner_id": partner_id,
+            "journal_id": journal_id,
+            "invoice_date": local_now().date().isoformat(),
+            "source_document_type": "booking_extra_service",
+            "source_document_id": str(charge_id),
+            "source_document_ref": f"{booking_number}-ADD",
+            "parent_booking_id": str(booking.id),
+            "invoice_role": "additional_service",
+            "allow_unpaid": True,
+            "is_paid": False,
+            "payment_status": "pending",
+            "amount_paid": 0.0,
+            "currency_code": currency,
+            "notes": notes or f"Additional service(s) for Booking {booking_number}",
+            "lines": norm_lines,
+        }
+        try:
+            resp = await self._client.post("/api/v1/internal/invoices/from-source/", json=body)
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                return {
+                    "invoice_id": str(data.get("invoice_id") or ""),
+                    "invoice_number": str(data.get("invoice_name") or ""),
+                    "state": str(data.get("state") or "posted"),
+                }
+            logger.warning(
+                "ushanr_create_extra_service_invoice_non_2xx",
+                booking_id=str(booking.id),
+                status_code=resp.status_code,
+                detail=resp.text[:300],
+            )
+            return None
+        except Exception as exc:
+            logger.warning("ushanr_create_extra_service_invoice_failed", booking_id=str(booking.id), error=str(exc))
+            return None
+
+    async def list_booking_invoices(self, booking_id: str) -> list[dict[str, Any]]:
+        """Fetch all invoices linked to a booking (redemption + additional services)."""
+        try:
+            resp = await self._client.get(f"/api/v1/internal/invoices/by-booking/{booking_id}/")
+            if resp.status_code == 200:
+                data = resp.json()
+                return list(data.get("data") or [])
+            return []
+        except Exception as exc:
+            logger.debug("ushanr_list_booking_invoices_failed", booking_id=str(booking_id), error=str(exc))
+            return []
+
     async def aclose(self) -> None:
         try:
             await self._client.aclose()

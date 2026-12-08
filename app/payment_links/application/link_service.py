@@ -150,8 +150,18 @@ class PaymentLinkService:
         request_data: dict[str, Any] | None = None,
     ) -> PaymentLink:
         canonical = normalise_target_type(target_type)
+        supp_payment: Any | None = None
         if canonical == PaymentLinkTarget.BOOKING.value:
-            target = await self._load_booking(target_id)
+            target, supp_payment = await self._load_booking(
+                target_id,
+                invoice_id=invoice_id,
+                invoice_number=invoice_number,
+            )
+            if supp_payment is not None:
+                if not invoice_id and getattr(supp_payment, "invoice_id", None):
+                    invoice_id = str(supp_payment.invoice_id)
+                if not invoice_number and getattr(supp_payment, "invoice_number", None):
+                    invoice_number = str(supp_payment.invoice_number)
         elif canonical == PaymentLinkTarget.GIFT_VOUCHER.value:
             target = await self._load_voucher(target_id)
         elif canonical == PaymentLinkTarget.COURSE_SUBSCRIPTION.value:
@@ -161,6 +171,8 @@ class PaymentLinkService:
 
         if amount is not None:
             resolved_amount = Decimal(str(amount))
+        elif supp_payment is not None:
+            resolved_amount = Decimal(str(supp_payment.total_amount))
         elif canonical == PaymentLinkTarget.BOOKING.value and target.status in (BookingStatus.CANCELLED.value, "cancelled"):
             p_data = target.payment_data or target.payments_data or {}
             ref_amt = None
@@ -266,6 +278,15 @@ class PaymentLinkService:
             created_by=actor_id,
             created_by_data=actor_data,
             expires_at=expires_at,
+            meta=(
+                {
+                    "is_supplementary": True,
+                    "supplementary_payment_id": str(supp_payment.id),
+                    "supplementary_payment_number": getattr(supp_payment, "payment_number", None),
+                }
+                if supp_payment is not None
+                else {}
+            ),
         )
         self._session.add(link)
         await self._session.flush()
@@ -491,23 +512,55 @@ class PaymentLinkService:
         )
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
-    async def _load_booking(self, booking_id: uuid.UUID) -> Booking:
+    async def _load_booking(
+        self,
+        booking_id: uuid.UUID,
+        *,
+        invoice_id: str | None = None,
+        invoice_number: str | None = None,
+    ) -> tuple[Booking, Any | None]:
         booking = (
             await self._session.execute(select(Booking).where(Booking.id == booking_id).with_for_update())
         ).scalar_one_or_none()
         if booking is None:
             raise NotFoundError("Booking not found.")
         status_val = str(booking.status).lower() if booking.status else ""
-        if booking.status not in _BOOKING_LINKABLE and status_val not in _BOOKING_LINKABLE:
-            raise ValidationError(
-                f"A payment link cannot be created for a booking in '{booking.status}' status."
-            )
         if status_val not in (BookingStatus.CANCELLED.value, "cancelled"):
             if booking.payment_status in _PAID_BOOKING_STATUSES or (
                 booking.payment_status and str(booking.payment_status).lower() in _PAID_BOOKING_STATUSES
             ):
+                # Allow creating a payment link for a pending supplementary invoice (additional services / extra time)
+                from app.payment.infrastructure.models import Payment
+
+                supp_stmt = (
+                    select(Payment)
+                    .where(
+                        Payment.booking_id == booking.id,
+                        Payment.payment_source == "additional_service",
+                        Payment.status.in_(["pending", "initiated", "not_initiated"]),
+                    )
+                    .order_by(Payment.created_at.desc())
+                )
+                pending_supps = list((await self._session.execute(supp_stmt)).scalars().all())
+                matched_supp = None
+                inv_num_clean = str(invoice_number or "").strip()
+                inv_id_clean = str(invoice_id or "").strip()
+                if inv_num_clean:
+                    matched_supp = next(
+                        (p for p in pending_supps if str(getattr(p, "invoice_number", "") or "").strip() == inv_num_clean),
+                        None,
+                    )
+                if matched_supp is None and inv_id_clean:
+                    matched_supp = next(
+                        (p for p in pending_supps if str(getattr(p, "invoice_id", "") or "").strip() == inv_id_clean),
+                        None,
+                    )
+                if matched_supp is None and pending_supps:
+                    matched_supp = pending_supps[0]
+                if matched_supp is not None:
+                    return booking, matched_supp
                 raise ValidationError("This booking is already paid.")
-        return booking
+        return booking, None
 
     async def _load_voucher(self, voucher_id: uuid.UUID) -> GiftVoucher:
         voucher = (
@@ -604,6 +657,27 @@ class PaymentLinkService:
         self, target_type: str, target: Booking | GiftVoucher, link: PaymentLink, actor_id: str
     ) -> None:
         """Expose the link on the target; the target's status is NOT changed for bookings."""
+        link_meta = link.meta if isinstance(link.meta, dict) else {}
+        if target_type == PaymentLinkTarget.BOOKING.value and link_meta.get("is_supplementary"):
+            # Do NOT overwrite the already-paid booking's primary payment_provider / payment_source.
+            # Attach the payment link directly onto the pending supplementary Payment record instead.
+            supp_pmt_id = link_meta.get("supplementary_payment_id")
+            if supp_pmt_id:
+                try:
+                    from app.payment.infrastructure.models import Payment
+                    supp_pmt = (
+                        await self._session.execute(
+                            select(Payment).where(Payment.id == uuid.UUID(str(supp_pmt_id)))
+                        )
+                    ).scalar_one_or_none()
+                    if supp_pmt is not None:
+                        supp_pmt.payment_url = link.payment_url
+                        supp_pmt.payment_link_id = link.id
+                        supp_pmt.payment_provider = link.provider_label
+                        supp_pmt.payment_gateway = link.gateway
+                except Exception:
+                    pass
+            return
         target.payment_url = link.payment_url
         target.payment_provider = link.provider_label
         if target_type == PaymentLinkTarget.BOOKING.value:

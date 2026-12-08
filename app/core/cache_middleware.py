@@ -46,7 +46,7 @@ PATH_TAG_MAPPING: dict[str, list[str]] = {
     "availability": ["availability"],
     "payments": ["payments"],
     "refunds": ["payments"],
-    "payment-links": ["payments"],
+    "payment-links": ["payments", "bookings", "availability", "vouchers", "courses", "shop_orders"],
     "shop": ["shop_orders"],
     "orders": ["shop_orders"],
     "cart": ["shop_orders"],
@@ -57,8 +57,8 @@ PATH_TAG_MAPPING: dict[str, list[str]] = {
     "customers": ["analytics"],
 }
 
-# Webhook path tags to invalidate
-WEBHOOK_TAGS = ["payments", "bookings", "availability", "vouchers"]
+# Webhook / callback path tags to invalidate (GET or POST callbacks settle payments, bookings, vouchers, courses, orders)
+WEBHOOK_TAGS = ["payments", "bookings", "availability", "vouchers", "courses", "shop_orders"]
 
 # Endpoints exempt from caching
 EXEMPT_CACHE_PATH_PREFIXES: tuple[str, ...] = (
@@ -89,7 +89,7 @@ def get_tags_for_path(path: str) -> list[str]:
     """Extract domain tags associated with an API path."""
     tags: set[str] = set()
     norm = path.lower()
-    if "webhook" in norm:
+    if "webhook" in norm or "callback" in norm:
         return list(WEBHOOK_TAGS)
 
     segments = [s.strip() for s in norm.split("/") if s.strip()]
@@ -188,7 +188,20 @@ class APICacheMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(prefix) or path.startswith(f"/booknpay{prefix}") for prefix in EXEMPT_CACHE_PATH_PREFIXES):
             return await call_next(request)
 
-        # ── 1. Mutating requests (POST, PUT, PATCH, DELETE) ──
+        # ── 1. Webhook / callback requests (GET or POST) ──
+        # Payment gateway callbacks (e.g. MyFatoorah GET redirect callback) mutate payment/voucher/booking
+        # state and return 200 or 302/307 redirects. Never cache them and always invalidate domain tags.
+        norm_path_lower = path.lower()
+        if "webhook" in norm_path_lower or "callback" in norm_path_lower:
+            response = await call_next(request)
+            if 200 <= response.status_code < 400:
+                try:
+                    await invalidate_cache_tags(*WEBHOOK_TAGS)
+                except Exception as exc:
+                    logger.debug("webhook_invalidation_error", error=str(exc))
+            return response
+
+        # ── 2. Mutating requests (POST, PUT, PATCH, DELETE) ──
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             response = await call_next(request)
             if 200 <= response.status_code < 400:

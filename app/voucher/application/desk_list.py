@@ -415,7 +415,11 @@ async def fetch_page(
                     Payment.payment_provider,
                     Payment.payment_method,
                 )
-                .where(Payment.voucher_id.in_(missing_ids))
+                .where(
+                    Payment.voucher_id.in_(missing_ids),
+                    or_(Payment.payment_source.is_(None), Payment.payment_source != "gift_voucher_settlement"),
+                    or_(Payment.payment_method.is_(None), Payment.payment_method != "gift_voucher"),
+                )
                 .order_by(Payment.created_at.desc())
             )
             seen: dict[Any, tuple[Any, Any, Any, Any]] = {}

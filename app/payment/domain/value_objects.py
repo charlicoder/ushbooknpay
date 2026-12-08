@@ -37,6 +37,7 @@ class PaymentProvider(str, Enum):
     KNET_POS = "knet_pos"
     KNET_CARD = "knet_pos"
     BOUBYAN = "boubyan"
+    GIFT_VOUCHER = "gift_voucher"
     OTHER = "other"  # unclear provider: stored as NULL
 
     @classmethod
@@ -50,16 +51,28 @@ class PaymentProvider(str, Enum):
             if (value or "").strip().lower() in {"knet", "card"}:
                 return cls.KNET_POS
             return cls.OTHER
-        return cls(canonical)
+        try:
+            return cls(canonical)
+        except ValueError:
+            return cls.OTHER
 
 
 class PaymentThrough(str, Enum):
-    """Channel through which payment was processed."""
+    """Channel or payment instrument through which payment was processed."""
 
     USHSPA = "ushspa"
     USHWEB = "ushweb"
     USHDESK = "ushdesk"
     DESK = "ushdesk"  # legacy alias of USHDESK
+    GIFT_VOUCHER = "gift_voucher"
+    KNET_POS = "knet_pos"
+    KNET_CARD = "knet_card"
+    BOUBYAN_LINK = "boubyan_link"
+    DEEMA_LINK = "deema_link"
+    MYFATOORAH = "myfatoorah"
+    APPLE_PAY = "apple_pay"
+    CASH = "cash"
+    CARD = "card"
     OTHER = "other"  # unclear channel: stored as NULL
 
     @classmethod
@@ -67,7 +80,12 @@ class PaymentThrough(str, Enum):
         from app.common.payment_attribution import normalise_through
 
         canonical = normalise_through(value)
-        return cls(canonical) if canonical else cls.OTHER
+        if not canonical:
+            return cls.OTHER
+        try:
+            return cls(canonical)
+        except ValueError:
+            return cls.OTHER
 
 
 class PaymentGateway(str, Enum):

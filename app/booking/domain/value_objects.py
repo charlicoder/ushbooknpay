@@ -122,6 +122,7 @@ class BookingPaymentProvider(str, Enum):
     KNET_POS = "knet_pos"
     KNET_CARD = "knet_pos"
     BOUBYAN = "boubyan"
+    GIFT_VOUCHER = "gift_voucher"
     OTHER = "other"  # unclear provider: stored as NULL
 
     @classmethod
@@ -133,7 +134,10 @@ class BookingPaymentProvider(str, Enum):
             if (value or "").strip().lower() in {"knet", "card"}:
                 return cls.KNET_POS
             return cls.OTHER
-        return cls(canonical)
+        try:
+            return cls(canonical)
+        except ValueError:
+            return cls.OTHER
 
 
 class BookingPaymentGateway(str, Enum):
@@ -160,11 +164,20 @@ class BookingPaymentGateway(str, Enum):
 
 
 class BookingPaymentThrough(str, Enum):
-    """Sales/Payment channel for bookings."""
+    """Sales/Payment channel or instrument for bookings."""
 
     USHSPA = "ushspa"
     USHWEB = "ushweb"
     USHDESK = "ushdesk"
+    GIFT_VOUCHER = "gift_voucher"
+    KNET_POS = "knet_pos"
+    KNET_CARD = "knet_card"
+    BOUBYAN_LINK = "boubyan_link"
+    DEEMA_LINK = "deema_link"
+    MYFATOORAH = "myfatoorah"
+    APPLE_PAY = "apple_pay"
+    CASH = "cash"
+    CARD = "card"
     OTHER = "other"  # unclear channel: stored as NULL
 
     @classmethod
@@ -172,7 +185,12 @@ class BookingPaymentThrough(str, Enum):
         from app.common.payment_attribution import normalise_through
 
         canonical = normalise_through(value)
-        return cls(canonical) if canonical else cls.OTHER
+        if not canonical:
+            return cls.OTHER
+        try:
+            return cls(canonical)
+        except ValueError:
+            return cls.OTHER
 
 
 # ── Value Objects ─────────────────────────────────────────────────────────────

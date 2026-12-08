@@ -1391,6 +1391,7 @@ class BookingListItem(BaseModel):
     created_by_user_data: dict[str, Any] | None = None
     created_by: str | None = None
     invoice_number: str | None = None
+    invoices: list[dict[str, Any]] = Field(default_factory=list)
     payment_number: str | None = None
 
 
@@ -1490,6 +1491,7 @@ class BookingDetailResponse(BaseModel):
     created_by_user_data: dict[str, Any] | None = None
     created_by: str | None = None
     invoice_number: str | None = None
+    invoices: list[dict[str, Any]] = Field(default_factory=list)
     invoice_id: str | None = None
     payment_number: str | None = None
     refund_number: str | None = None
@@ -1562,6 +1564,7 @@ class CreateBookingDataResponse(BaseModel):
     created_by_user_data: dict[str, Any] | None = None
     created_by: str | None = None
     invoice_number: str | None = None
+    invoices: list[dict[str, Any]] = Field(default_factory=list)
     invoice_id: str | None = None
     payment_number: str | None = None
 

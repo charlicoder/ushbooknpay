@@ -77,11 +77,21 @@ _THROUGH = {
     "ushspa": THROUGH_USHSPA, "app": THROUGH_USHSPA, "mobile": THROUGH_USHSPA,
     "mobileapp": THROUGH_USHSPA, "ios": THROUGH_USHSPA, "android": THROUGH_USHSPA,
     "ushspaapp": THROUGH_USHSPA,
+    # Payment instrument / method values allowed on Payment.payment_through
+    "giftvoucher": "gift_voucher", "voucher": "gift_voucher",
+    "knetpos": "knet_pos", "knetterminal": "knet_pos",
+    "knetcard": "knet_card", "knet": "knet_card",
+    "boubyanlink": "boubyan_link", "boubyan": "boubyan_link",
+    "deemalink": "deema_link", "deema": "deema_link",
+    "myfatoorah": "myfatoorah",
+    "applepay": "apple_pay",
+    "cash": "cash",
+    "card": "card",
 }
 
 
 def normalise_through(value: Any) -> str | None:
-    """``ushweb`` | ``ushspa`` | ``ushdesk`` or None when unknown."""
+    """Normalise payment_through (channels and payment instruments) or None when unknown."""
     return _THROUGH.get(_key(value))
 
 
@@ -95,6 +105,7 @@ _PROVIDER = {
     "tapcard": PROVIDER_TAP, "tapapplepay": PROVIDER_TAP,
     "knetcard": PROVIDER_KNET_POS, "knetpos": PROVIDER_KNET_POS, "knetterminal": PROVIDER_KNET_POS,
     "boubyan": PROVIDER_BOUBYAN, "boubyanlink": PROVIDER_BOUBYAN,
+    "giftvoucher": "gift_voucher", "voucher": "gift_voucher",
 }
 
 
@@ -212,6 +223,12 @@ def apply_attribution(obj: Any) -> None:
                 pdata = getattr(obj, "payment_data", None)
                 if isinstance(pdata, dict):
                     through = normalise_through(pdata.get("payment_through") or pdata.get("source"))
+        if through is None and type(obj).__name__ == "Payment":
+            # Derive payment_through from payment_method / payment_provider when not explicitly set
+            through = (
+                normalise_through(getattr(obj, "payment_method", None))
+                or normalise_through(getattr(obj, "payment_provider", None))
+            )
         obj.payment_through = through
 
     provider = None

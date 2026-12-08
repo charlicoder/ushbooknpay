@@ -1530,6 +1530,21 @@ class BookingService:
                     logger.warning("sync_booking_payment_status_failed", error=str(exc))
 
             if status in (BookingStatus.COMPLETED, "completed"):
+                # Per-service payment gate: paid voucher services can be checked in / started,
+                # but the booking cannot be marked completed while any added non-voucher
+                # extra service invoice remains unpaid.
+                unpaid_extras = [
+                    (s.get("service_data") or {}).get("name") or s.get("invoice_number") or "Additional Service"
+                    for s in (booking.services or [])
+                    if isinstance(s, dict)
+                    and s.get("billing_type") == "additional_service"
+                    and str(s.get("payment_status") or "").lower() not in ("paid", "success")
+                ]
+                if unpaid_extras:
+                    raise ValidationError(
+                        f"Cannot complete booking: unpaid additional service(s) pending payment ({', '.join(unpaid_extras)})."
+                    )
+
                 from app.booking.domain.therapist_ledger import build_completed_therapist_services
 
                 if not getattr(booking, "completed_at", None):
@@ -2005,6 +2020,24 @@ class BookingService:
 
         is_paid = str(old_payment_status).lower() in ("success", "paid")
         is_refund_req = bool(booking.payment_status == "refund_requested" or is_paid)
+        _is_voucher_booking = bool(
+            str(getattr(booking, "payment_type", "") or "").lower() == "gift_voucher"
+            or getattr(booking, "voucher_id", None) is not None
+        )
+        if _is_voucher_booking:
+            # Reverse IFRS 15 voucher settlement in ushanr so remaining balance is restored on INV-VOU
+            try:
+                from app.integrations.ushanr_client import UshanrClient
+                ushanr_rev = UshanrClient()
+                try:
+                    await ushanr_rev.reverse_voucher_settlement(
+                        str(booking.id),
+                        reason=reason or "Booking cancelled",
+                    )
+                finally:
+                    await ushanr_rev.aclose()
+            except Exception as rev_exc:
+                logger.warning("reverse_voucher_settlement_failed", booking_id=str(booking.id), error=str(rev_exc))
         if _is_course:
             is_paid = False
             is_refund_req = False
@@ -2281,24 +2314,45 @@ class BookingService:
         try:
             from app.payment.infrastructure.models import Payment, Refund
             from app.payment_links.infrastructure.models import PaymentLink
+            from app.booking.domain.invoices import build_booking_invoices_from_payments
+
             p_stmt = (
-                select(Payment.payment_number, Payment.id, Payment.invoice_number, Payment.invoice_id, Payment.payment_url)
+                select(Payment)
                 .where(Payment.booking_id == booking_id)
-                .order_by(Payment.created_at.desc())
+                .order_by(Payment.created_at.asc())
             )
             p_res = await self._session.execute(p_stmt)
-            p_row = p_res.first()
-            if p_row:
-                if p_row[0] and not getattr(b, "payment_number", None):
-                    setattr(b, "payment_number", p_row[0])
-                if p_row[1] and not getattr(b, "payment_id", None):
-                    setattr(b, "payment_id", str(p_row[1]))
-                if p_row[2] and not getattr(b, "invoice_number", None):
-                    setattr(b, "invoice_number", p_row[2])
-                if p_row[3] and not getattr(b, "invoice_id", None):
-                    setattr(b, "invoice_id", str(p_row[3]))
-                if p_row[4] and not getattr(b, "payment_url", None):
-                    setattr(b, "payment_url", p_row[4])
+            all_payments = list(p_res.scalars().all())
+
+            # Hydrate full 1-to-1 invoice <-> payment list on the booking
+            setattr(b, "_hydrated_invoices", build_booking_invoices_from_payments(b, all_payments))
+
+            # Resolve the PRIMARY payment (matching booking.invoice_number, or the earliest
+            # non-supplementary payment) — never overwrite with a newer supplementary payment.
+            primary_p = None
+            b_inv_num = getattr(b, "invoice_number", None)
+            if b_inv_num:
+                primary_p = next(
+                    (p for p in all_payments if p.invoice_number and str(p.invoice_number).strip() == str(b_inv_num).strip()),
+                    None,
+                )
+            if primary_p is None:
+                primary_p = next(
+                    (p for p in all_payments if getattr(p, "payment_source", None) != "additional_service"),
+                    all_payments[0] if all_payments else None,
+                )
+
+            if primary_p is not None:
+                if primary_p.payment_number and not getattr(b, "payment_number", None):
+                    setattr(b, "payment_number", primary_p.payment_number)
+                if primary_p.id and not getattr(b, "payment_id", None):
+                    setattr(b, "payment_id", str(primary_p.id))
+                if primary_p.invoice_number and not getattr(b, "invoice_number", None):
+                    setattr(b, "invoice_number", primary_p.invoice_number)
+                if primary_p.invoice_id and not getattr(b, "invoice_id", None):
+                    setattr(b, "invoice_id", str(primary_p.invoice_id))
+                if primary_p.payment_url and not getattr(b, "payment_url", None):
+                    setattr(b, "payment_url", primary_p.payment_url)
 
             if not getattr(b, "payment_url", None):
                 pl_stmt = (

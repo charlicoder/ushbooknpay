@@ -37,6 +37,7 @@ async def resolve_package_context(
     items: list[Any],
     *,
     allow_component_swap: bool = False,
+    allow_partial_package: bool = False,
     is_home_service: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Validate package coverage across all session items; return per-package pricing context."""
@@ -62,7 +63,18 @@ async def resolve_package_context(
             raise SessionValidationError(f"Package '{pkg.get('name', pid)}' has no included services.")
         included_ids = sorted(str(c.get("id")) for c in included)
         requested_ids = sorted(r[2] for r in refs)
-        if allow_component_swap:
+        is_partial = False
+        if allow_partial_package:
+            if (
+                not requested_ids
+                or len(set(requested_ids)) != len(requested_ids)
+                or not set(requested_ids).issubset(set(included_ids))
+            ):
+                raise SessionValidationError(
+                    f"Package '{pkg.get('name', pid)}' can only include services from the package without duplicates."
+                )
+            is_partial = set(requested_ids) != set(included_ids)
+        elif allow_component_swap:
             if len(requested_ids) != len(included_ids) or len(set(requested_ids)) != len(requested_ids):
                 raise SessionValidationError(
                     f"Package '{pkg.get('name', pid)}' must be booked with each of its included "
@@ -77,10 +89,18 @@ async def resolve_package_context(
         raw_home_price = pkg.get("home_service_price") if is_home_service else None
         home_price_dec = _to_decimal(raw_home_price)
         pkg_price = home_price_dec if (is_home_service and home_price_dec > 0) else _to_decimal(pkg.get("base_price"))
+        included_addons = pkg.get("included_addons") or []
+        catalog_sum = sum((_to_decimal(c.get("base_price")) for c in included), _to_decimal(0)) + sum(
+            (_to_decimal(a.get("price")) for a in included_addons if isinstance(a, dict)), _to_decimal(0)
+        )
+        alloc_ratio = (pkg_price / catalog_sum) if (catalog_sum > 0 and pkg_price > 0) else _to_decimal(1)
         ctx[pid] = {
             "name": pkg.get("name") or "",
             "price": pkg_price,
             "carrier": carrier,
+            "is_partial": is_partial,
+            "alloc_ratio": alloc_ratio,
+            "component_prices": {str(c.get("id")): _to_decimal(c.get("base_price")) for c in included},
             "durations": {str(c.get("id")): c.get("duration_minutes") for c in included},
         }
     return ctx
@@ -108,7 +128,13 @@ def apply_package_context(
         duration = info["durations"].get(sid)
         if duration:
             entry["duration_minutes"] = int(duration)
-        entry["base_price"] = f"{info['price']:.3f}" if info["carrier"] == (session_index, j) else "0.000"
+        if info.get("is_partial"):
+            comp_base = info.get("component_prices", {}).get(sid) or _to_decimal(entry.get("base_price"))
+            ratio = info.get("alloc_ratio") or _to_decimal(1)
+            allocated = (comp_base * ratio).quantize(_to_decimal("0.001"))
+            entry["base_price"] = f"{allocated:.3f}"
+        else:
+            entry["base_price"] = f"{info['price']:.3f}" if info["carrier"] == (session_index, j) else "0.000"
         sd = entry.get("service_data")
         if isinstance(sd, dict):
             sd["package_id"] = pid

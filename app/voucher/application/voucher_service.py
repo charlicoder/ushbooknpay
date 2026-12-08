@@ -988,7 +988,7 @@ class GiftVoucherService:
             # If the client redeemed a packaged service whose included_services were fetched
             # dynamically from ushauth (not embedded in voucher.services JSONB), recognise
             # the package via redemption.package_id (or single-package voucher) and accept
-            # its component service entries cleanly.
+            # its component service entries cleanly — supporting BOTH full and partial redemptions.
             redemption_pkg_id = str(redemption.get("package_id") or "").strip().lower()
             is_dynamic_package_redemption = bool(
                 redemption_pkg_id
@@ -997,31 +997,72 @@ class GiftVoucherService:
             if is_dynamic_package_redemption:
                 package_ids.add(redemption_pkg_id)
 
+            # Persist package component metadata onto voucher.services so subsequent partial
+            # redemptions and remaining_service_ids() know every included service & add-on.
+            pkg_components_meta = redemption.get("package_services")
+            pkg_addons_meta = redemption.get("package_addons")
+            if is_dynamic_package_redemption and isinstance(pkg_components_meta, list) and pkg_components_meta:
+                updated_v_svcs: list[dict[str, Any]] = []
+                meta_persisted = False
+                for e in raw_entries:
+                    e_copy = dict(e) if isinstance(e, dict) else {}
+                    e_sid = str(e_copy.get("service_id") or "").strip().lower()
+                    if e_sid == redemption_pkg_id:
+                        sd = dict(e_copy.get("service_data") or {})
+                        if not sd.get("included_services"):
+                            sd["is_packaged_services"] = True
+                            sd["included_services"] = pkg_components_meta
+                            if isinstance(pkg_addons_meta, list):
+                                sd["included_addons"] = pkg_addons_meta
+                            e_copy["service_data"] = sd
+                            meta_persisted = True
+                    updated_v_svcs.append(e_copy)
+                if meta_persisted:
+                    voucher.services = updated_v_svcs
+                    # Recompute all_ids from the package's component services
+                    comp_ids_from_meta = [
+                        str((c or {}).get("id") or (c or {}).get("service_id") or "").strip().lower()
+                        for c in pkg_components_meta
+                        if isinstance(c, dict) and ((c or {}).get("id") or (c or {}).get("service_id"))
+                    ]
+                    if comp_ids_from_meta:
+                        all_ids = list(dict.fromkeys(comp_ids_from_meta))
+
+            # Also accept explicit package_service_ids list when voucher.services still only has the package UUID
+            pkg_service_ids_param = [
+                str(x).strip().lower()
+                for x in (redemption.get("package_service_ids") or [])
+                if x
+            ]
+            if is_dynamic_package_redemption and pkg_service_ids_param:
+                all_ids = list(dict.fromkeys(pkg_service_ids_param))
+
             already_used = {str(u).strip().lower() for u in used_service_ids(voucher)}
             new_ids: list[str] = []
             used_entries: list[dict[str, Any]] = []
             redemption_items = redemption.get("services") or []
 
             if is_dynamic_package_redemption and redemption_items:
-                # Redeeming a packaged voucher by its component services:
-                # record every component entry and mark the package / all voucher ids as used.
+                # Redeeming a packaged voucher by its component services (partial or full):
+                # record only the component services redeemed in THIS booking so remaining
+                # services stay redeemable in future bookings.
                 for item in redemption_items:
                     if not isinstance(item, dict):
                         continue
                     comp_sid = str(item.get("service_id") or "").strip().lower()
+                    if not comp_sid:
+                        continue
+                    if comp_sid in already_used or comp_sid in new_ids:
+                        raise ValidationError(f"Service {comp_sid} has already been redeemed.")
+                    new_ids.append(comp_sid)
                     used_entries.append(
                         {
-                            "service_id": comp_sid or redemption_pkg_id,
+                            "service_id": comp_sid,
                             "service_name": item.get("service_name"),
                             "addon_ids": [str(a) for a in (item.get("addon_ids") or [])],
                             "extra_time": max(int(item.get("extra_time") or 0), 0),
                         }
                     )
-                for pid in all_ids:
-                    if pid not in already_used and pid not in new_ids:
-                        new_ids.append(pid)
-                if not new_ids and redemption_pkg_id:
-                    new_ids.append(redemption_pkg_id)
             else:
                 for item in redemption_items:
                     sid = str((item or {}).get("service_id") or "").strip().lower()
@@ -1045,6 +1086,9 @@ class GiftVoucherService:
                     # service (marked is_packaged_services) or is_full_redemption is true, accept it.
                     if sid not in all_ids:
                         if package_ids or bool(redemption.get("is_full_redemption")):
+                            if sid in already_used or sid in new_ids:
+                                raise ValidationError(f"Service {sid} has already been redeemed.")
+                            new_ids.append(sid)
                             used_entries.append(
                                 {
                                     "service_id": sid,
@@ -1053,9 +1097,6 @@ class GiftVoucherService:
                                     "extra_time": max(int(item.get("extra_time") or 0), 0),
                                 }
                             )
-                            for pid in all_ids:
-                                if pid not in already_used and pid not in new_ids:
-                                    new_ids.append(pid)
                             continue
                         raise ValidationError(f"Service {sid or '?'} is not part of this voucher.")
                     if sid in already_used or sid in new_ids:
@@ -1072,16 +1113,68 @@ class GiftVoucherService:
             if not new_ids:
                 raise ValidationError("A redemption must include at least one service.")
 
+            # Enrich redemption entry with the booking's settlement invoice & payment details
+            # (created during POST /bookings right before this PATCH /vouchers/{id}/ call).
+            redemption_booking_id = str(updates.get("booking_id") or redemption.get("booking_id") or "") or None
+            stl_inv_id: str | None = None
+            stl_inv_num: str | None = None
+            stl_pmt_num: str | None = None
+            stl_amt_str: str | None = None
+            if redemption_booking_id:
+                try:
+                    from sqlalchemy import select as sa_select
+                    from app.payment.infrastructure.models import Payment
+                    bk_uuid = uuid.UUID(redemption_booking_id)
+                    stl_row = (
+                        await self._session.execute(
+                            sa_select(
+                                Payment.invoice_id,
+                                Payment.invoice_number,
+                                Payment.payment_number,
+                                Payment.total_amount,
+                            )
+                            .where(
+                                Payment.booking_id == bk_uuid,
+                                Payment.payment_source == "gift_voucher_settlement",
+                            )
+                            .order_by(Payment.created_at.desc())
+                            .limit(1)
+                        )
+                    ).first()
+                    if stl_row:
+                        stl_inv_id = str(stl_row[0]) if stl_row[0] else None
+                        stl_inv_num = str(stl_row[1]) if stl_row[1] else None
+                        stl_pmt_num = str(stl_row[2]) if stl_row[2] else None
+                        if stl_row[3] is not None:
+                            stl_amt_str = f"{Decimal(str(stl_row[3])):.3f}"
+                except Exception:
+                    pass
+            if stl_amt_str is None and redemption.get("settled_amount") is not None:
+                try:
+                    stl_amt_str = f"{Decimal(str(redemption['settled_amount'])):.3f}"
+                except Exception:
+                    pass
+
             now_utc = datetime.now(tz=timezone.utc)
+            new_redemption_record: dict[str, Any] = {
+                "booking_id": redemption_booking_id,
+                "booking_number": redemption.get("booking_number"),
+                "redeemed_at": now_utc.isoformat(),
+                "redeemed_by": str(updates.get("redeemed_by") or "") or None,
+                "services": used_entries,
+            }
+            if stl_inv_id:
+                new_redemption_record["invoice_id"] = stl_inv_id
+            if stl_inv_num:
+                new_redemption_record["invoice_number"] = stl_inv_num
+            if stl_pmt_num:
+                new_redemption_record["settlement_payment_number"] = stl_pmt_num
+            if stl_amt_str:
+                new_redemption_record["settled_amount"] = stl_amt_str
+
             voucher.redemptions = [
                 *list(voucher.redemptions or []),
-                {
-                    "booking_id": str(updates.get("booking_id") or redemption.get("booking_id") or "") or None,
-                    "booking_number": redemption.get("booking_number"),
-                    "redeemed_at": now_utc.isoformat(),
-                    "redeemed_by": str(updates.get("redeemed_by") or "") or None,
-                    "services": used_entries,
-                },
+                new_redemption_record,
             ]
             # Details of the latest redemption
             voucher.redeemed_at = now_utc
@@ -1092,15 +1185,16 @@ class GiftVoucherService:
                 voucher.booking_data = updates["booking_data"]
             if updates.get("redeemed_by") is not None:
                 voucher.redeemed_by = updates["redeemed_by"]
+
             all_used = already_used | set(new_ids)
-            if package_ids and not all(i in all_used for i in all_ids):
-                raise ValidationError(
-                    "Partial redemption is not allowed for packaged services. "
-                    "All included package services must be redeemed together."
-                )
+            is_all_services_used = (
+                all(i in all_used for i in all_ids)
+                if all_ids and not (len(all_ids) == 1 and all_ids[0] in package_ids)
+                else bool(redemption.get("is_full_redemption"))
+            )
             updates["status"] = (
                 GiftVoucherStatus.REDEEMED.value
-                if all(i in all_used for i in all_ids)
+                if is_all_services_used
                 else GiftVoucherStatus.PARTIALLY_REDEEMED.value
             )
 
