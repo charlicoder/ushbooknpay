@@ -386,6 +386,79 @@ class PaymentSettlementService:
                     logger.warning("supplementary_link_ushanr_pay_failed", error=str(exc))
             return
 
+        # Check whether this payment link is a split payment leg (1 or 2)
+        split_leg_raw = link_meta.get("split_leg")
+        if split_leg_raw is not None and supp_payment is None:
+            from app.common.split_payment import reconcile_booking_split_payments
+
+            existing_leg_pmt = (
+                await self._session.execute(
+                    select(Payment).where(Payment.payment_link_id == link.id).limit(1).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if existing_leg_pmt is None:
+                payment_number = await generate_payment_number(self._session)
+                existing_leg_pmt = Payment(
+                    payment_number=payment_number,
+                    booking_id=booking.id,
+                    customer_id=booking.customer_id,
+                    customer_data=booking.customer_data,
+                    service_id=booking.service_id,
+                    service_data=booking.service_data,
+                    branch_id=booking.branch_id,
+                    branch_data=booking.branch_data,
+                    service_arrangement_id=booking.service_arrangement_id,
+                    service_arrangement_data=booking.service_arrangement_data,
+                    total_amount=link.amount,
+                    total_duration=int(booking.total_duration or booking.duration_minutes or 0),
+                    currency=link.currency,
+                    status=PaymentTransactionStatus.SUCCESS.value,
+                    payment_for=booking.booking_type or "branch_service",
+                    payment_provider=link.provider_label,
+                    payment_through=str(link.payment_method or link.gateway or "myfatoorah").strip()[:20],
+                    payment_gateway=link.gateway,
+                    payment_provider_group=provider_group_for(link.gateway),
+                    payment_source=link.gateway,
+                    payment_link_id=link.id,
+                    payment_method=link.payment_method or "card",
+                    payment_url=link.payment_url,
+                    invoice_id=link.gateway_invoice_id,
+                    invoice_number=link.invoice_number or booking.invoice_number,
+                    invoice_value=link.amount,
+                    payment_id=link.gateway_payment_id,
+                    transaction_id=link.transaction_id,
+                    track_id=link.track_id,
+                    reference_id=link.reference_id,
+                    transaction_status="SUCCESS",
+                    transaction_date=paid_at.isoformat(),
+                    paid_at=paid_at,
+                    created_by_user=link.created_by,
+                    created_by_user_data=link.created_by_data,
+                    payment_data={
+                        "payment_link_id": str(link.id),
+                        "gateway": link.gateway,
+                        "split_leg": int(split_leg_raw),
+                    },
+                )
+                self._session.add(existing_leg_pmt)
+                await self._session.flush()
+            else:
+                existing_leg_pmt.status = PaymentTransactionStatus.SUCCESS.value
+                existing_leg_pmt.paid_at = paid_at
+                existing_leg_pmt.transaction_status = "SUCCESS"
+                await self._session.flush()
+
+            link.payment_row_id = existing_leg_pmt.id
+            await reconcile_booking_split_payments(
+                self._session,
+                booking,
+                paid_at=paid_at,
+                invoice_id=link.invoice_id,
+                invoice_number=link.invoice_number or booking.invoice_number,
+                source=f"payment_link_{link.gateway}",
+            )
+            return
+
         old_status = booking.status
         if booking.status in {
             BookingStatus.REQUESTED.value,
@@ -559,6 +632,39 @@ class PaymentSettlementService:
         ).scalar_one_or_none()
         if voucher is None:
             raise ValidationError("Gift voucher no longer exists.")
+
+        # Split payment leg on gift voucher: create dedicated Payment row and activate only when paid_total >= total_amount
+        v_link_meta = link.meta if isinstance(link.meta, dict) else {}
+        v_split_leg = v_link_meta.get("split_leg")
+        if v_split_leg is not None:
+            from app.common.split_payment import reconcile_voucher_split_payments
+
+            existing_leg_pmt = (
+                await self._session.execute(
+                    select(Payment).where(Payment.payment_link_id == link.id).limit(1).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if existing_leg_pmt is None:
+                existing_leg_pmt = await self._create_voucher_payment(link, voucher, paid_at)
+                epdata = dict(existing_leg_pmt.payment_data or {})
+                epdata["split_leg"] = int(v_split_leg)
+                existing_leg_pmt.payment_data = epdata
+                await self._session.flush()
+            else:
+                existing_leg_pmt.status = PaymentTransactionStatus.SUCCESS.value
+                existing_leg_pmt.paid_at = paid_at
+                await self._session.flush()
+
+            link.payment_row_id = existing_leg_pmt.id
+            await reconcile_voucher_split_payments(
+                self._session,
+                voucher,
+                paid_at=paid_at,
+                invoice_id=link.invoice_id,
+                invoice_number=link.invoice_number,
+                actor_id=link.created_by,
+            )
+            return
 
         payment_stmt = (
             select(Payment)

@@ -147,6 +147,7 @@ class PaymentLinkService:
         invoice_number: str | None = None,
         force_new: bool = False,
         expiry_minutes: int | None = None,
+        split_leg: int | None = None,
         request_data: dict[str, Any] | None = None,
     ) -> PaymentLink:
         canonical = normalise_target_type(target_type)
@@ -189,7 +190,7 @@ class PaymentLinkService:
             raise ValidationError("Cannot create a payment link for a zero amount.")
         amount = resolved_amount
 
-        existing = await self._find_open_link(canonical, target_id)
+        existing = await self._find_open_link(canonical, target_id, split_leg=split_leg)
         if (
             existing is not None
             and existing.gateway != self._gateway.name
@@ -237,9 +238,24 @@ class PaymentLinkService:
         if invoice_number is not None and not str(invoice_number).strip():
             invoice_number = None
 
-        invoice_id, invoice_number = await self._resolve_invoice(
-            canonical, target, invoice_id, invoice_number
-        )
+        if split_leg is not None:
+            from app.common.split_payment import ensure_split_leg_invoice
+
+            split_inv_id, split_inv_num = await ensure_split_leg_invoice(
+                target_type=canonical,
+                target=target,
+                split_leg=split_leg,
+                amount=amount,
+                paid=False,
+            )
+            if split_inv_id:
+                invoice_id = split_inv_id
+            if split_inv_num:
+                invoice_number = split_inv_num
+        else:
+            invoice_id, invoice_number = await self._resolve_invoice(
+                canonical, target, invoice_id, invoice_number
+            )
         is_booking = canonical == PaymentLinkTarget.BOOKING.value
         # Course subscriptions carry their customer like bookings (customer_id / customer_data)
         is_course = canonical == PaymentLinkTarget.COURSE_SUBSCRIPTION.value
@@ -278,15 +294,18 @@ class PaymentLinkService:
             created_by=actor_id,
             created_by_data=actor_data,
             expires_at=expires_at,
-            meta=(
-                {
-                    "is_supplementary": True,
-                    "supplementary_payment_id": str(supp_payment.id),
-                    "supplementary_payment_number": getattr(supp_payment, "payment_number", None),
-                }
-                if supp_payment is not None
-                else {}
-            ),
+            meta={
+                **(
+                    {
+                        "is_supplementary": True,
+                        "supplementary_payment_id": str(supp_payment.id),
+                        "supplementary_payment_number": getattr(supp_payment, "payment_number", None),
+                    }
+                    if supp_payment is not None
+                    else {}
+                ),
+                **({"split_leg": split_leg} if split_leg is not None else {}),
+            },
         )
         self._session.add(link)
         await self._session.flush()
@@ -323,6 +342,21 @@ class PaymentLinkService:
         link.gateway_response = result.raw_response
         link.status = PaymentLinkStatus.PENDING.value
         await self._attach_link_to_target(canonical, target, link, actor_id)
+        if split_leg is not None:
+            from app.common.split_payment import register_pending_split_invoice
+
+            await register_pending_split_invoice(
+                self._session,
+                target_type=canonical,
+                target=target,
+                split_leg=split_leg,
+                amount=amount,
+                invoice_id=invoice_id,
+                invoice_number=invoice_number,
+                provider=self._gateway.provider_label,
+                payment_url=link.payment_url,
+                payment_link_id=str(link.id),
+            )
         await self._session.flush()
         logger.info(
             "payment_link_created",
@@ -498,14 +532,23 @@ class PaymentLinkService:
         link.meta = {**(link.meta or {}), "cancel_reason": reason, "cancelled_at": datetime.now(timezone.utc).isoformat()}
 
     # ── Internals ───────────────────────────────────────────────────────
-    async def _find_open_link(self, target_type: str, target_id: uuid.UUID) -> PaymentLink | None:
+    async def _find_open_link(
+        self,
+        target_type: str,
+        target_id: uuid.UUID,
+        *,
+        split_leg: int | None = None,
+    ) -> PaymentLink | None:
+        conds = [
+            PaymentLink.target_type == target_type,
+            PaymentLink.target_id == target_id,
+            PaymentLink.status.in_(OPEN_STATUSES),
+        ]
+        if split_leg is not None:
+            conds.append(PaymentLink.meta["split_leg"].astext == str(split_leg))
         stmt = (
             select(PaymentLink)
-            .where(
-                PaymentLink.target_type == target_type,
-                PaymentLink.target_id == target_id,
-                PaymentLink.status.in_(OPEN_STATUSES),
-            )
+            .where(*conds)
             .order_by(PaymentLink.created_at.desc())
             .limit(1)
             .with_for_update()

@@ -20,6 +20,7 @@ def upsert_booking_invoice(booking: Any, entry: dict[str, Any]) -> list[dict[str
     inv_id = str(entry.get("invoice_id") or "").strip()
     pmt_id = str(entry.get("payment_id") or "").strip()
     pmt_num = str(entry.get("payment_number") or "").strip()
+    split_leg = entry.get("split_leg")
 
     matched_idx: int | None = None
     for idx, cur in enumerate(existing):
@@ -29,6 +30,9 @@ def upsert_booking_invoice(booking: Any, entry: dict[str, Any]) -> list[dict[str
             matched_idx = idx
             break
         if inv_id and str(cur.get("invoice_id") or "").strip() == inv_id:
+            matched_idx = idx
+            break
+        if split_leg is not None and cur.get("split_leg") == split_leg:
             matched_idx = idx
             break
         if pmt_id and str(cur.get("payment_id") or "").strip() == pmt_id:
@@ -91,19 +95,21 @@ def build_booking_invoices_from_payments(
         p_status = str(getattr(p, "status", None) or "pending").lower()
         is_paid = p_status in ("success", "paid")
 
+        p_split_leg = pdata.get("split_leg")
         role = (
             "voucher_redemption"
             if (p_source == "gift_voucher_settlement" or pdata.get("is_voucher_settlement"))
             else (
                 "additional_service"
                 if (p_source == "additional_service" or pdata.get("is_additional_service"))
-                else "standard"
+                else ("split_payment" if p_split_leg is not None else "standard")
             )
         )
         rec = {
             "invoice_id": str(inv_id) if inv_id else None,
             "invoice_number": inv_num,
             "invoice_role": role,
+            "split_leg": int(p_split_leg) if p_split_leg is not None else None,
             "amount": float(getattr(p, "total_amount", 0) or 0),
             "currency": getattr(p, "currency", None) or "KWD",
             "status": "paid" if is_paid else "pending",
@@ -113,6 +119,7 @@ def build_booking_invoices_from_payments(
             "payment_method": getattr(p, "payment_method", None),
             "payment_provider": getattr(p, "payment_provider", None),
             "payment_through": getattr(p, "payment_through", None) or getattr(p, "payment_method", None),
+            "payment_url": getattr(p, "payment_url", None),
             "transaction_id": getattr(p, "transaction_id", None) or getattr(p, "reference_id", None),
             "track_id": getattr(p, "track_id", None),
             "reference_id": getattr(p, "reference_id", None),

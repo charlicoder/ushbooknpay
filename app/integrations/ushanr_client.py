@@ -395,6 +395,119 @@ class UshanrClient:
             logger.warning("ushanr_create_booking_invoice_failed", booking_id=str(booking.id), error=str(exc))
             return None
 
+    async def create_or_get_split_leg_invoice(
+        self,
+        *,
+        target_type: str,
+        target: Any,
+        split_leg: int,
+        amount: Decimal,
+        paid: bool = False,
+        payment_id: str | None = None,
+        payment_status: str | None = None,
+    ) -> dict[str, str] | None:
+        """Create (or fetch existing) dedicated ushanr invoice for a single split payment leg."""
+        company_id = self._settings.USHANR_COMPANY_ID
+        journal_id = self._settings.USHANR_AR_JOURNAL_ID
+        revenue_acct = self._settings.USHANR_REVENUE_ACCOUNT_ID
+        if not (company_id and journal_id and revenue_acct):
+            logger.warning("ushanr_split_invoice_missing_config")
+            return None
+
+        is_booking = target_type == "booking"
+        src_doc_type = "booking" if is_booking else "gift_voucher"
+        src_doc_id = f"{target.id}:split:{split_leg}"
+
+        # Idempotent check first
+        existing = await self.get_invoice_by_source(src_doc_type, src_doc_id)
+        if existing and existing.get("invoice_name"):
+            return {
+                "invoice_id": str(existing.get("invoice_id") or ""),
+                "invoice_number": str(existing.get("invoice_name") or ""),
+            }
+
+        cust_data = (
+            getattr(target, "customer_data", None)
+            if is_booking
+            else (getattr(target, "sender_data", None) or getattr(target, "recipient_data", None))
+        ) or {}
+        if not isinstance(cust_data, dict):
+            cust_data = {}
+        cust_id = str(getattr(target, "customer_id", None) if is_booking else getattr(target, "sender_id", None) or "")
+        cust_name = str(cust_data.get("name") or cust_data.get("full_name") or "Customer").strip() or "Customer"
+        cust_phone = str(cust_data.get("phone_number") or cust_data.get("phone") or "").strip()
+        cust_email = str(cust_data.get("email") or "").strip()
+
+        partner_id = await self.ensure_partner(
+            company_id=company_id,
+            external_id=cust_id or str(target.id),
+            name=cust_name,
+            phone=cust_phone,
+            email=cust_email,
+        )
+        if not partner_id:
+            return None
+
+        svc_data = getattr(target, "service_data", None) or {}
+        svc_name = (svc_data.get("name") if isinstance(svc_data, dict) else None) or (
+            "Spa Service" if is_booking else "Gift Voucher"
+        )
+        ref_num = (
+            getattr(target, "booking_number", None)
+            if is_booking
+            else getattr(target, "voucher_number", None)
+        ) or str(target.id)
+        currency = getattr(target, "currency", None) or "KWD"
+        leg_amt = Decimal(str(amount)).quantize(Decimal("0.001"))
+
+        body: dict[str, Any] = {
+            "company_id": company_id,
+            "partner_id": partner_id,
+            "journal_id": journal_id,
+            "invoice_date": local_now().date().isoformat(),
+            "source_document_type": src_doc_type,
+            "source_document_id": src_doc_id,
+            "source_document_ref": f"{ref_num} (Split {split_leg}/2)",
+            "currency_code": currency,
+            "notes": f"{'Booking' if is_booking else 'Gift Voucher'} {ref_num} — Split Payment {split_leg}/2",
+            "invoice_role": "split_payment",
+            "lines": [
+                {
+                    "account_id": revenue_acct,
+                    "name": f"{svc_name} (Split Payment {split_leg}/2)",
+                    "quantity": 1.0,
+                    "unit_price": float(leg_amt),
+                    "discount": 0.0,
+                }
+            ],
+            "is_paid": bool(paid),
+            "payment_status": payment_status or ("success" if paid else "pending"),
+            "amount_paid": float(leg_amt) if paid else 0.0,
+            "payment_id": str(payment_id or ""),
+        }
+        if is_booking:
+            body["parent_booking_id"] = str(target.id)
+
+        try:
+            resp = await self._client.post("/api/v1/internal/invoices/from-source/", json=body)
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                return {
+                    "invoice_id": str(data.get("invoice_id") or ""),
+                    "invoice_number": str(data.get("invoice_name") or ""),
+                }
+            logger.warning(
+                "ushanr_create_split_invoice_non_200",
+                target_id=str(target.id),
+                split_leg=split_leg,
+                status_code=resp.status_code,
+                detail=resp.text[:300],
+            )
+            return None
+        except Exception as exc:
+            logger.warning("ushanr_create_split_invoice_failed", target_id=str(target.id), error=str(exc))
+            return None
+
     async def create_or_get_course_subscription_invoice_data(
         self,
         *,

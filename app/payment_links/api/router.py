@@ -38,6 +38,7 @@ from app.core.logging import get_logger
 from app.core.security import TokenPayload, require_permission
 from app.payment_links import get_gateway
 from app.payment_links.api.schemas import (
+    ConfirmSplitPaymentLegRequest,
     CreatePaymentLinkRequest,
     PaymentLinkOut,
     RefundOut,
@@ -532,9 +533,236 @@ async def create_payment_link(
         invoice_number=body.invoice_number,
         force_new=body.force_new,
         expiry_minutes=body.expiry_minutes,
+        split_leg=body.split_leg,
         request_data=body.model_dump(mode="json"),
     )
     return _ok(PaymentLinkOut.from_link(link), status.HTTP_201_CREATED)
+
+
+@router.post("/split-confirm/", summary="Confirm a manual split payment leg (KNET POS / Boubyan Link)")
+@router.post("/split-confirm", include_in_schema=False)
+async def confirm_split_payment_leg(
+    body: ConfirmSplitPaymentLegRequest,
+    session: DBSession,
+    user: Annotated[TokenPayload, Depends(require_permission("payment_links.create"))],
+) -> JSONResponse:
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from app.booking.infrastructure.models import Booking
+    from app.common.payment_attribution import normalise_method, normalise_provider, normalise_through
+    from app.common.split_payment import reconcile_booking_split_payments, reconcile_voucher_split_payments
+    from app.payment.domain.value_objects import PaymentTransactionStatus
+    from app.payment.infrastructure.models import Payment
+    from app.payment.infrastructure.repository import generate_payment_number
+    from app.payment_links.application.link_service import normalise_target_type
+    from app.voucher.infrastructure.models import GiftVoucher
+
+    actor_id, actor_data = _actor(user)
+    canonical_target = normalise_target_type(body.target_type)
+    paid_at = datetime.now(timezone.utc)
+    if body.paid_at:
+        try:
+            paid_at = datetime.fromisoformat(body.paid_at.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+
+    prov_norm = normalise_provider(body.provider) or body.provider.strip().lower()
+    is_boubyan = "boubyan" in prov_norm or "boubyan" in str(body.payment_method or "").lower()
+    resolved_provider = "boubyan" if is_boubyan else ("knet_pos" if "knet" in prov_norm else prov_norm)
+    resolved_method = normalise_method(body.payment_method, provider=resolved_provider) or (
+        "boubyan_link" if is_boubyan else "knet_card"
+    )
+    resolved_through = normalise_through(resolved_method) or normalise_through(resolved_provider) or (
+        "boubyan_link" if is_boubyan else "knet_pos"
+    )
+    resolved_gateway = body.payment_gateway or ("Other" if is_boubyan else "KNET")
+    ref = body.reference_id or body.transaction_id
+
+    if canonical_target == "booking":
+        booking = (
+            await session.execute(select(Booking).where(Booking.id == body.target_id).with_for_update())
+        ).scalar_one_or_none()
+        if booking is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found.")
+
+        existing = (
+            await session.execute(
+                select(Payment)
+                .where(
+                    Payment.booking_id == booking.id,
+                    Payment.payment_data["split_leg"].astext == str(body.split_leg),
+                )
+                .limit(1)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+
+        if existing is None:
+            payment = Payment(
+                payment_number=await generate_payment_number(session),
+                booking_id=booking.id,
+                customer_id=booking.customer_id,
+                customer_data=booking.customer_data,
+                service_id=booking.service_id,
+                service_data=booking.service_data,
+                branch_id=booking.branch_id,
+                branch_data=booking.branch_data,
+                branch_name=booking.branch_name,
+                service_arrangement_id=booking.service_arrangement_id,
+                service_arrangement_data=booking.service_arrangement_data,
+                total_amount=body.amount,
+                total_duration=int(booking.total_duration or booking.duration_minutes or 0),
+                currency=booking.currency or "KWD",
+                status=PaymentTransactionStatus.SUCCESS.value,
+                payment_for=booking.booking_type or "branch_service",
+                payment_provider=resolved_provider,
+                payment_through=resolved_through,
+                payment_gateway=resolved_gateway,
+                payment_source="split_payment",
+                payment_method=resolved_method,
+                invoice_id=None,
+                invoice_number=None,
+                invoice_value=body.amount,
+                transaction_id=body.transaction_id or ref,
+                reference_id=ref,
+                transaction_status="SUCCESS",
+                transaction_date=paid_at.isoformat(),
+                paid_at=paid_at,
+                created_by_user=actor_id,
+                created_by_user_data=actor_data,
+                payment_data={
+                    "split_leg": body.split_leg,
+                    "provider": resolved_provider,
+                    "method": resolved_method,
+                    "notes": body.notes,
+                },
+            )
+            session.add(payment)
+            await session.flush()
+        else:
+            payment = existing
+            payment.total_amount = body.amount
+            payment.status = PaymentTransactionStatus.SUCCESS.value
+            payment.paid_at = paid_at
+            payment.payment_provider = resolved_provider
+            payment.payment_method = resolved_method
+            payment.payment_through = resolved_through
+            payment.reference_id = ref or payment.reference_id
+            payment.transaction_id = (body.transaction_id or ref) or payment.transaction_id
+            await session.flush()
+
+        summary = await reconcile_booking_split_payments(
+            session,
+            booking,
+            paid_at=paid_at,
+            invoice_id=body.invoice_id,
+            invoice_number=body.invoice_number or booking.invoice_number,
+            source=f"split_{resolved_provider}",
+        )
+        await session.commit()
+        return _ok(
+            {
+                "payment_id": str(payment.id),
+                "payment_number": payment.payment_number,
+                "split_leg": body.split_leg,
+                "amount": float(body.amount),
+                **summary,
+            }
+        )
+
+    # gift_voucher
+    voucher = (
+        await session.execute(select(GiftVoucher).where(GiftVoucher.id == body.target_id).with_for_update())
+    ).scalar_one_or_none()
+    if voucher is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Gift voucher not found.")
+
+    existing = (
+        await session.execute(
+            select(Payment)
+            .where(
+                Payment.voucher_id == voucher.id,
+                Payment.payment_data["split_leg"].astext == str(body.split_leg),
+            )
+            .limit(1)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    if existing is None:
+        payment = Payment(
+            payment_number=await generate_payment_number(session),
+            voucher_id=voucher.id,
+            voucher_number=voucher.voucher_number,
+            customer_id=voucher.sender_id,
+            customer_data=voucher.sender_data,
+            service_id=voucher.service_id,
+            service_data=voucher.service_data,
+            branch_id=voucher.branch_id,
+            branch_data=voucher.branch_data,
+            service_arrangement_id=voucher.service_arrangement_id,
+            service_arrangement_data=voucher.service_arrangement_data,
+            total_amount=body.amount,
+            total_duration=int(voucher.total_duration or 0),
+            currency=voucher.currency or "KWD",
+            status=PaymentTransactionStatus.SUCCESS.value,
+            payment_for="gift_voucher",
+            payment_provider=resolved_provider,
+            payment_through=resolved_through,
+            payment_gateway=resolved_gateway,
+            payment_source="split_payment",
+            payment_method=resolved_method,
+            recipient_phone=voucher.recipient_phone,
+            recipient_data=voucher.recipient_data,
+            invoice_id=None,
+            invoice_number=None,
+            invoice_value=body.amount,
+            transaction_id=body.transaction_id or ref,
+            reference_id=ref,
+            transaction_status="SUCCESS",
+            transaction_date=paid_at.isoformat(),
+            paid_at=paid_at,
+            created_by_user=actor_id,
+            created_by_user_data=actor_data,
+            payment_data={
+                "split_leg": body.split_leg,
+                "provider": resolved_provider,
+                "method": resolved_method,
+                "notes": body.notes,
+            },
+        )
+        session.add(payment)
+        await session.flush()
+    else:
+        payment = existing
+        payment.total_amount = body.amount
+        payment.status = PaymentTransactionStatus.SUCCESS.value
+        payment.paid_at = paid_at
+        payment.payment_provider = resolved_provider
+        payment.payment_method = resolved_method
+        payment.payment_through = resolved_through
+        payment.reference_id = ref or payment.reference_id
+        payment.transaction_id = (body.transaction_id or ref) or payment.transaction_id
+        await session.flush()
+
+    summary = await reconcile_voucher_split_payments(
+        session,
+        voucher,
+        paid_at=paid_at,
+        invoice_id=body.invoice_id,
+        invoice_number=body.invoice_number,
+        actor_id=actor_id,
+    )
+    await session.commit()
+    return _ok(
+        {
+            "payment_id": str(payment.id),
+            "payment_number": payment.payment_number,
+            "split_leg": body.split_leg,
+            "amount": float(body.amount),
+            **summary,
+        }
+    )
 
 
 @router.get("/", summary="List payment links for a booking / voucher")
