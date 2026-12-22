@@ -633,8 +633,57 @@ class PaymentSettlementService:
         if voucher is None:
             raise ValidationError("Gift voucher no longer exists.")
 
-        # Split payment leg on gift voucher: create dedicated Payment row and activate only when paid_total >= total_amount
         v_link_meta = link.meta if isinstance(link.meta, dict) else {}
+
+        # 1. Check whether this payment link is for a supplementary (additional_service) invoice on the voucher
+        v_supp_pmt_id_str = v_link_meta.get("supplementary_payment_id")
+        v_supp_payment: Payment | None = None
+        if v_link_meta.get("is_supplementary") and v_supp_pmt_id_str:
+            try:
+                v_supp_payment = (
+                    await self._session.execute(
+                        select(Payment).where(Payment.id == uuid.UUID(str(v_supp_pmt_id_str))).with_for_update()
+                    )
+                ).scalar_one_or_none()
+            except Exception:
+                v_supp_payment = None
+        if v_supp_payment is None and link.invoice_number:
+            v_supp_payment = (
+                await self._session.execute(
+                    select(Payment)
+                    .where(
+                        Payment.voucher_id == voucher.id,
+                        Payment.payment_source == "additional_service",
+                        Payment.invoice_number == link.invoice_number,
+                    )
+                    .limit(1)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+
+        if v_supp_payment is not None:
+            from app.voucher.application.additional_charges import settle_voucher_supplementary_payment
+
+            link.payment_row_id = v_supp_payment.id
+            await settle_voucher_supplementary_payment(
+                self._session,
+                voucher,
+                v_supp_payment,
+                payment_method=link.payment_method or link.gateway or "card",
+                payment_provider=link.provider_label or link.gateway or "MyFatoorah",
+                payment_gateway=link.gateway,
+                payment_through=str(link.payment_method or link.gateway or "myfatoorah").strip()[:20],
+                transaction_reference=link.transaction_id or link.reference_id,
+                track_id=link.track_id,
+                gateway_payment_id=link.gateway_payment_id,
+                payment_link_id=link.id,
+                payment_url=link.payment_url,
+                paid_at=paid_at,
+                actor_id=link.created_by,
+            )
+            return
+
+        # 2. Split payment leg on gift voucher: create dedicated Payment row and activate only when paid_total >= total_amount
         v_split_leg = v_link_meta.get("split_leg")
         if v_split_leg is not None:
             from app.common.split_payment import reconcile_voucher_split_payments
@@ -668,7 +717,10 @@ class PaymentSettlementService:
 
         payment_stmt = (
             select(Payment)
-            .where(Payment.voucher_id == voucher.id)
+            .where(
+                Payment.voucher_id == voucher.id,
+                Payment.payment_source != "additional_service",
+            )
             .order_by(Payment.created_at.desc())
             .limit(1)
             .with_for_update()
@@ -696,6 +748,40 @@ class PaymentSettlementService:
             await self._session.flush()
 
         link.payment_row_id = payment.id
+
+        # If this voucher also has a pending supplementary invoice, mark the original invoice
+        # paid in payment_data['invoices'] and ONLY activate when ALL invoices are paid.
+        from app.voucher.application.additional_charges import (
+            has_pending_voucher_invoices,
+            mark_original_voucher_invoice_paid_in_pdata,
+            reconcile_voucher_invoices_and_activate,
+        )
+
+        await mark_original_voucher_invoice_paid_in_pdata(
+            voucher,
+            paid_at=paid_at,
+            payment_id=str(payment.id),
+            payment_number=payment.payment_number,
+            invoice_id=link.gateway_invoice_id or payment.invoice_id,
+            invoice_number=link.invoice_number or payment.invoice_number,
+            payment_provider=link.provider_label,
+            payment_method=link.payment_method,
+            payment_through=PaymentThrough.USHDESK.value,
+            transaction_id=link.transaction_id,
+            track_id=link.track_id,
+            reference_id=link.reference_id,
+            payment_url=link.payment_url,
+        )
+        if await has_pending_voucher_invoices(self._session, voucher):
+            await reconcile_voucher_invoices_and_activate(
+                self._session,
+                voucher,
+                paid_at=paid_at,
+                actor_id=link.created_by,
+                note="Original voucher invoice paid; waiting for supplementary invoice payment.",
+            )
+            return
+
         snapshot = {
             "payment_id": link.gateway_payment_id or str(payment.id),
             "payment_number": payment.payment_number,

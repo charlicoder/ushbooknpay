@@ -1626,6 +1626,124 @@ async def update_voucher_status(
     if body.status == "redeemed" and redeemed_by is not None:
         actor_id = str(redeemed_by)
 
+    # Guard: if staff is paying the ORIGINAL voucher invoice (status -> active/scheduled)
+    # while a supplementary additional-charge invoice is still pending, mark the original
+    # invoice paid and keep voucher in payment_pending until ALL invoices are paid.
+    if str(body.status or "").strip().lower() in ("active", "scheduled"):
+        from app.voucher.application.additional_charges import (
+            has_pending_voucher_invoices,
+            mark_original_voucher_invoice_paid_in_pdata,
+            reconcile_voucher_invoices_and_activate,
+        )
+        from app.payment.infrastructure.models import Payment
+        from app.payment.infrastructure.repository import generate_payment_number
+
+        v_row = (
+            await session.execute(select(GiftVoucher).where(GiftVoucher.id == voucher_id).with_for_update())
+        ).scalar_one_or_none()
+        if v_row is not None:
+            supp_pending = (
+                await session.execute(
+                    select(Payment).where(
+                        Payment.voucher_id == v_row.id,
+                        Payment.payment_source == "additional_service",
+                        Payment.status.in_(["pending", "initiated", "not_initiated"]),
+                    )
+                )
+            ).scalars().all()
+            if supp_pending:
+                now_utc = datetime.now(tz=timezone.utc)
+                pdata_in = body.payment_data if isinstance(body.payment_data, dict) else {}
+                ref_val = (
+                    pdata_in.get("reference_id")
+                    or pdata_in.get("transaction_id")
+                    or body.payment_id
+                )
+                # Compute original invoice amount (exclude pending supplementary invoices)
+                supp_total = sum(Decimal(str(p.total_amount or 0)) for p in supp_pending)
+                orig_amt = max(Decimal("0.000"), Decimal(str(v_row.total_amount or 0)) - supp_total)
+                orig_pmt = (
+                    await session.execute(
+                        select(Payment)
+                        .where(
+                            Payment.voucher_id == v_row.id,
+                            Payment.payment_source != "additional_service",
+                        )
+                        .order_by(Payment.created_at.asc())
+                        .limit(1)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if orig_pmt is None:
+                    orig_pmt = Payment(
+                        payment_number=await generate_payment_number(session),
+                        voucher_id=v_row.id,
+                        voucher_number=v_row.voucher_number,
+                        customer_id=v_row.sender_id,
+                        customer_data=v_row.sender_data,
+                        service_id=v_row.service_id,
+                        service_data=v_row.service_data,
+                        branch_id=v_row.branch_id,
+                        branch_data=v_row.branch_data,
+                        service_arrangement_id=v_row.service_arrangement_id,
+                        service_arrangement_data=v_row.service_arrangement_data,
+                        total_amount=orig_amt,
+                        total_duration=int(v_row.total_duration or 0),
+                        currency=v_row.currency or "KWD",
+                        status="success",
+                        payment_for="gift_voucher",
+                        payment_provider=body.payment_provider or "desk",
+                        payment_through=body.payment_through or "ushdesk",
+                        payment_method=pdata_in.get("payment_method") or body.payment_provider or "card",
+                        transaction_id=ref_val,
+                        reference_id=ref_val,
+                        transaction_status="SUCCESS",
+                        paid_at=now_utc,
+                        created_by_user=actor_id,
+                        created_by_user_data=actor_data,
+                    )
+                    session.add(orig_pmt)
+                    await session.flush()
+                else:
+                    orig_pmt.status = "success"
+                    orig_pmt.paid_at = now_utc
+                    orig_pmt.payment_provider = body.payment_provider or orig_pmt.payment_provider
+                    orig_pmt.payment_through = body.payment_through or orig_pmt.payment_through
+                    if ref_val:
+                        orig_pmt.transaction_id = ref_val
+                        orig_pmt.reference_id = ref_val
+                    await session.flush()
+
+                await mark_original_voucher_invoice_paid_in_pdata(
+                    v_row,
+                    paid_at=now_utc,
+                    payment_id=str(orig_pmt.id),
+                    payment_number=orig_pmt.payment_number,
+                    invoice_id=str(orig_pmt.invoice_id) if orig_pmt.invoice_id else None,
+                    invoice_number=orig_pmt.invoice_number,
+                    payment_provider=orig_pmt.payment_provider,
+                    payment_method=orig_pmt.payment_method,
+                    payment_through=orig_pmt.payment_through,
+                    transaction_id=orig_pmt.transaction_id,
+                    reference_id=orig_pmt.reference_id,
+                )
+                await reconcile_voucher_invoices_and_activate(
+                    session,
+                    v_row,
+                    paid_at=now_utc,
+                    actor_id=actor_id,
+                    actor_name=actor_name,
+                    actor_role=actor_role,
+                    actor_data=actor_data,
+                    note="Original voucher invoice settled; awaiting remaining supplementary invoice payment.",
+                )
+                await session.commit()
+                data = _voucher_to_response(v_row)
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={"success": True, "data": data.model_dump(mode="json")},
+                )
+
     try:
         voucher = await svc.update_status(
             voucher_id,
@@ -1777,6 +1895,147 @@ async def cancel_gift_voucher(
             "success": True,
             "data": data.model_dump(mode="json"),
             "refund": refund_payload,
+        },
+    )
+
+
+@router.post(
+    "/{voucher_id}/additional-charges/",
+    summary="Add new services, add-ons, or extra minutes to an unredeemed / partially redeemed voucher (Admin only)",
+    status_code=status.HTTP_201_CREATED,
+)
+@router.post(
+    "/{voucher_id}/additional-charges",
+    include_in_schema=False,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_voucher_additional_charges_endpoint(
+    voucher_id: uuid.UUID,
+    body: dict[str, Any],
+    _: RequireAppToken,
+    session: DBSession,
+    request: Request,
+) -> JSONResponse:
+    """Admin-only: add new services, add-ons, or extra minutes to a gift voucher.
+    Creates a separate unpaid supplementary invoice and sets voucher to payment_pending
+    until all invoices are paid.
+    """
+    from types import SimpleNamespace
+    from app.voucher.application.additional_charges import add_voucher_additional_charges
+
+    body_ns = SimpleNamespace(**{k: v for k, v in (body or {}).items() if isinstance(k, str)})
+    if not _is_admin_caller(request, body_ns):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can add services, add-ons, or extra minutes to a gift voucher.",
+        )
+
+    v_res = await session.execute(
+        select(GiftVoucher).where(GiftVoucher.id == voucher_id).with_for_update()
+    )
+    voucher = v_res.scalar_one_or_none()
+    if voucher is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Gift voucher not found.")
+
+    actor_id, actor_name, actor_role, actor_data = _resolve_api_requester_details(request, body_ns)
+
+    try:
+        result = await add_voucher_additional_charges(
+            session,
+            voucher,
+            new_services=list(body.get("new_services") or []),
+            existing_service_additions=list(body.get("existing_service_additions") or []),
+            notes=body.get("notes") or body.get("update_note"),
+            actor_id=actor_id,
+            actor_name=actor_name,
+            actor_role=actor_role,
+            actor_data=actor_data,
+        )
+        await session.commit()
+    except ValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+
+    v_data = _voucher_to_response(voucher)
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "success": True,
+            "data": result,
+            "voucher": v_data.model_dump(mode="json"),
+        },
+    )
+
+
+@router.post(
+    "/{voucher_id}/additional-charges/{payment_id}/pay/",
+    summary="Mark a voucher's supplementary additional-charge invoice as paid (KNET POS / Boubyan / Manual)",
+)
+@router.post(
+    "/{voucher_id}/additional-charges/{payment_id}/pay",
+    include_in_schema=False,
+)
+async def pay_voucher_additional_charge_endpoint(
+    voucher_id: uuid.UUID,
+    payment_id: uuid.UUID,
+    body: dict[str, Any],
+    _: RequireAppToken,
+    session: DBSession,
+    request: Request,
+) -> JSONResponse:
+    """Pay a pending supplementary invoice on a gift voucher. Activates the voucher
+    and sends receiver SMS/WhatsApp ONLY when ALL invoices on the voucher are paid.
+    """
+    from types import SimpleNamespace
+    from app.payment.infrastructure.models import Payment
+    from app.voucher.application.additional_charges import settle_voucher_supplementary_payment
+
+    v_res = await session.execute(
+        select(GiftVoucher).where(GiftVoucher.id == voucher_id).with_for_update()
+    )
+    voucher = v_res.scalar_one_or_none()
+    if voucher is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Gift voucher not found.")
+
+    p_res = await session.execute(
+        select(Payment)
+        .where(Payment.id == payment_id, Payment.voucher_id == voucher_id)
+        .with_for_update()
+    )
+    supp_payment = p_res.scalar_one_or_none()
+    if supp_payment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Supplementary payment record not found for this gift voucher.",
+        )
+
+    body_ns = SimpleNamespace(**{k: v for k, v in (body or {}).items() if isinstance(k, str)})
+    actor_id, actor_name, actor_role, actor_data = _resolve_api_requester_details(request, body_ns)
+
+    result = await settle_voucher_supplementary_payment(
+        session,
+        voucher,
+        supp_payment,
+        payment_method=str(body.get("payment_method") or "card"),
+        payment_provider=str(body.get("payment_provider") or "knet_pos"),
+        payment_gateway=body.get("payment_gateway"),
+        payment_through=body.get("payment_through") or body.get("payment_method") or body.get("payment_provider"),
+        transaction_reference=body.get("transaction_reference") or body.get("reference_id") or body.get("transaction_id"),
+        receipt_image=body.get("receipt_image"),
+        notes=body.get("notes"),
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_role=actor_role,
+        actor_data=actor_data,
+    )
+    await session.commit()
+
+    v_data = _voucher_to_response(voucher)
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "success": True,
+            "data": result,
+            "voucher": v_data.model_dump(mode="json"),
         },
     )
 

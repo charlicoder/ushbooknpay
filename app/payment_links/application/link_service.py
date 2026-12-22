@@ -164,7 +164,16 @@ class PaymentLinkService:
                 if not invoice_number and getattr(supp_payment, "invoice_number", None):
                     invoice_number = str(supp_payment.invoice_number)
         elif canonical == PaymentLinkTarget.GIFT_VOUCHER.value:
-            target = await self._load_voucher(target_id)
+            target, supp_payment = await self._load_voucher(
+                target_id,
+                invoice_id=invoice_id,
+                invoice_number=invoice_number,
+            )
+            if supp_payment is not None:
+                if not invoice_id and getattr(supp_payment, "invoice_id", None):
+                    invoice_id = str(supp_payment.invoice_id)
+                if not invoice_number and getattr(supp_payment, "invoice_number", None):
+                    invoice_number = str(supp_payment.invoice_number)
         elif canonical == PaymentLinkTarget.COURSE_SUBSCRIPTION.value:
             target = await self._load_course_subscription(target_id)
         else:
@@ -190,7 +199,12 @@ class PaymentLinkService:
             raise ValidationError("Cannot create a payment link for a zero amount.")
         amount = resolved_amount
 
-        existing = await self._find_open_link(canonical, target_id, split_leg=split_leg)
+        existing = await self._find_open_link(
+            canonical,
+            target_id,
+            split_leg=split_leg,
+            invoice_number=invoice_number,
+        )
         if (
             existing is not None
             and existing.gateway != self._gateway.name
@@ -538,6 +552,7 @@ class PaymentLinkService:
         target_id: uuid.UUID,
         *,
         split_leg: int | None = None,
+        invoice_number: str | None = None,
     ) -> PaymentLink | None:
         conds = [
             PaymentLink.target_type == target_type,
@@ -546,6 +561,8 @@ class PaymentLinkService:
         ]
         if split_leg is not None:
             conds.append(PaymentLink.meta["split_leg"].astext == str(split_leg))
+        if invoice_number and str(invoice_number).strip():
+            conds.append(PaymentLink.invoice_number == str(invoice_number).strip())
         stmt = (
             select(PaymentLink)
             .where(*conds)
@@ -605,18 +622,72 @@ class PaymentLinkService:
                 raise ValidationError("This booking is already paid.")
         return booking, None
 
-    async def _load_voucher(self, voucher_id: uuid.UUID) -> GiftVoucher:
+    async def _load_voucher(
+        self,
+        voucher_id: uuid.UUID,
+        *,
+        invoice_id: str | None = None,
+        invoice_number: str | None = None,
+    ) -> tuple[GiftVoucher, Any | None]:
+        from app.payment.infrastructure.models import Payment
+
         voucher = (
             await self._session.execute(select(GiftVoucher).where(GiftVoucher.id == voucher_id).with_for_update())
         ).scalar_one_or_none()
         if voucher is None:
             raise NotFoundError("Gift voucher not found.")
+
+        # Check for pending supplementary (additional_service) payments on this voucher
+        supp_stmt = (
+            select(Payment)
+            .where(
+                Payment.voucher_id == voucher.id,
+                Payment.payment_source == "additional_service",
+                Payment.status.in_(["pending", "initiated", "not_initiated"]),
+            )
+            .order_by(Payment.created_at.desc())
+        )
+        pending_supps = list((await self._session.execute(supp_stmt)).scalars().all())
+        matched_supp = None
+        inv_num_clean = str(invoice_number or "").strip()
+        inv_id_clean = str(invoice_id or "").strip()
+        if inv_num_clean:
+            matched_supp = next(
+                (p for p in pending_supps if str(getattr(p, "invoice_number", "") or "").strip() == inv_num_clean),
+                None,
+            )
+        if matched_supp is None and inv_id_clean:
+            matched_supp = next(
+                (p for p in pending_supps if str(getattr(p, "invoice_id", "") or "").strip() == inv_id_clean),
+                None,
+            )
+
+        if matched_supp is not None:
+            return voucher, matched_supp
+
         allowed = (GiftVoucherStatus.CREATED.value, GiftVoucherStatus.PAYMENT_PENDING.value)
         if voucher.status not in allowed:
+            if pending_supps:
+                return voucher, pending_supps[0]
             raise ValidationError(
                 f"A payment link can only be created for unpaid vouchers (current: {voucher.status})."
             )
-        return voucher
+
+        # If voucher is payment_pending and the original invoice is already paid (only supplementary pending),
+        # automatically bind this link to the pending supplementary invoice.
+        if pending_supps and not inv_num_clean and not inv_id_clean:
+            pdata = voucher.payment_data if isinstance(voucher.payment_data, dict) else {}
+            invs = pdata.get("invoices") if isinstance(pdata.get("invoices"), list) else []
+            orig_pending = any(
+                isinstance(i, dict)
+                and str(i.get("invoice_role") or "standard").lower() != "additional_service"
+                and str(i.get("status") or i.get("payment_status") or "").lower() not in ("paid", "success", "completed", "cancelled", "refunded")
+                for i in invs
+            )
+            if not orig_pending:
+                return voucher, pending_supps[0]
+
+        return voucher, None
 
     async def _load_course_subscription(self, subscription_id: uuid.UUID) -> Any:
         from app.course.domain.value_objects import PAYABLE_STATUSES
@@ -701,8 +772,8 @@ class PaymentLinkService:
     ) -> None:
         """Expose the link on the target; the target's status is NOT changed for bookings."""
         link_meta = link.meta if isinstance(link.meta, dict) else {}
-        if target_type == PaymentLinkTarget.BOOKING.value and link_meta.get("is_supplementary"):
-            # Do NOT overwrite the already-paid booking's primary payment_provider / payment_source.
+        if target_type in (PaymentLinkTarget.BOOKING.value, PaymentLinkTarget.GIFT_VOUCHER.value) and link_meta.get("is_supplementary"):
+            # Do NOT overwrite the already-paid booking/voucher's primary payment_provider / payment_url.
             # Attach the payment link directly onto the pending supplementary Payment record instead.
             supp_pmt_id = link_meta.get("supplementary_payment_id")
             if supp_pmt_id:
@@ -720,6 +791,25 @@ class PaymentLinkService:
                         supp_pmt.payment_gateway = link.gateway
                 except Exception:
                     pass
+                if target_type == PaymentLinkTarget.GIFT_VOUCHER.value and isinstance(getattr(target, "payment_data", None), dict):
+                    pdata_v = dict(target.payment_data)
+                    for key in ("invoices", "supplementary_invoices"):
+                        arr = pdata_v.get(key)
+                        if isinstance(arr, list):
+                            pdata_v[key] = [
+                                (
+                                    {
+                                        **entry,
+                                        "payment_url": link.payment_url,
+                                        "payment_link_id": str(link.id),
+                                        "payment_provider": link.provider_label,
+                                    }
+                                    if isinstance(entry, dict) and str(entry.get("payment_id") or "") == str(supp_pmt_id)
+                                    else entry
+                                )
+                                for entry in arr
+                            ]
+                    target.payment_data = pdata_v
             return
         target.payment_url = link.payment_url
         target.payment_provider = link.provider_label

@@ -32,6 +32,7 @@ _TRANSITIONS: dict[GiftVoucherStatus, frozenset[GiftVoucherStatus]] = {
     }),
     GiftVoucherStatus.PAYMENT_PENDING: frozenset({
         GiftVoucherStatus.ACTIVE,
+        GiftVoucherStatus.PARTIALLY_REDEEMED,
         GiftVoucherStatus.SCHEDULED,
         GiftVoucherStatus.PAYMENT_PENDING,  # idempotent retry
         GiftVoucherStatus.CANCELLED,
@@ -39,10 +40,12 @@ _TRANSITIONS: dict[GiftVoucherStatus, frozenset[GiftVoucherStatus]] = {
     # Paid but not yet delivered. Cannot be redeemed; the scheduler activates it.
     GiftVoucherStatus.SCHEDULED: frozenset({
         GiftVoucherStatus.SCHEDULED,  # idempotent payment retry / reschedule
+        GiftVoucherStatus.PAYMENT_PENDING,  # admin added extra items with pending invoice
         GiftVoucherStatus.ACTIVE,
         GiftVoucherStatus.CANCELLED,
     }),
     GiftVoucherStatus.ACTIVE: frozenset({
+        GiftVoucherStatus.PAYMENT_PENDING,  # admin added extra items with pending invoice
         GiftVoucherStatus.PARTIALLY_REDEEMED,
         GiftVoucherStatus.REDEEMED,
         GiftVoucherStatus.EXPIRED,
@@ -50,6 +53,7 @@ _TRANSITIONS: dict[GiftVoucherStatus, frozenset[GiftVoucherStatus]] = {
     }),
     # Some gifted services used; more bookings may follow until every service is used.
     GiftVoucherStatus.PARTIALLY_REDEEMED: frozenset({
+        GiftVoucherStatus.PAYMENT_PENDING,  # admin added extra items with pending invoice
         GiftVoucherStatus.PARTIALLY_REDEEMED,
         GiftVoucherStatus.REDEEMED,
         GiftVoucherStatus.EXPIRED,

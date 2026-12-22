@@ -913,6 +913,85 @@ class UshanrClient:
             logger.warning("ushanr_create_extra_service_invoice_failed", booking_id=str(booking.id), error=str(exc))
             return None
 
+    async def create_voucher_extra_service_invoice(
+        self,
+        *,
+        voucher: Any,
+        charge_id: str,
+        lines: list[dict[str, Any]],
+        total_amount: Decimal,
+        customer_name: str = "",
+        customer_phone: str = "",
+        customer_email: str = "",
+        notes: str | None = None,
+    ) -> dict[str, str] | None:
+        """Create an unpaid (posted) supplementary invoice in ushanr for admin additions to a gift voucher."""
+        company_id = self._settings.USHANR_COMPANY_ID
+        journal_id = self._settings.USHANR_AR_JOURNAL_ID
+        revenue_acct = self._settings.USHANR_REVENUE_ACCOUNT_ID
+        if not (company_id and journal_id and revenue_acct):
+            return None
+
+        sender_id = str(getattr(voucher, "sender_id", "") or getattr(voucher, "id", ""))
+        partner_id = await self.ensure_partner(
+            company_id=company_id,
+            external_id=sender_id,
+            name=customer_name or "Customer",
+            phone=customer_phone,
+            email=customer_email,
+        )
+        if not partner_id:
+            return None
+
+        voucher_number = str(getattr(voucher, "voucher_number", None) or str(voucher.id))
+        currency = getattr(voucher, "currency", "KWD") or "KWD"
+        norm_lines = [
+            {
+                "account_id": ln.get("account_id") or revenue_acct,
+                "name": ln.get("name") or "Additional Voucher Item",
+                "quantity": float(ln.get("quantity", 1.0)),
+                "unit_price": float(ln.get("unit_price", 0.0)),
+                "discount": float(ln.get("discount", 0.0)),
+            }
+            for ln in lines
+        ]
+        body = {
+            "company_id": company_id,
+            "partner_id": partner_id,
+            "journal_id": journal_id,
+            "invoice_date": local_now().date().isoformat(),
+            "source_document_type": "gift_voucher",
+            "source_document_id": f"{voucher.id}:extra:{charge_id}",
+            "source_document_ref": f"{voucher_number}-ADD",
+            "invoice_role": "additional_service",
+            "allow_unpaid": True,
+            "is_paid": False,
+            "payment_status": "pending",
+            "amount_paid": 0.0,
+            "currency_code": currency,
+            "notes": notes or f"Additional service(s)/add-ons for Gift Voucher {voucher_number}",
+            "lines": norm_lines,
+        }
+        try:
+            resp = await self._client.post("/api/v1/internal/invoices/from-source/", json=body)
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                return {
+                    "invoice_id": str(data.get("invoice_id") or ""),
+                    "invoice_number": str(data.get("invoice_name") or ""),
+                    "state": str(data.get("state") or "posted"),
+                }
+            logger.warning(
+                "ushanr_create_voucher_extra_invoice_non_2xx",
+                voucher_id=str(voucher.id),
+                status_code=resp.status_code,
+                detail=resp.text[:300],
+            )
+            return None
+        except Exception as exc:
+            logger.warning("ushanr_create_voucher_extra_invoice_failed", voucher_id=str(voucher.id), error=str(exc))
+            return None
+
     async def list_booking_invoices(self, booking_id: str) -> list[dict[str, Any]]:
         """Fetch all invoices linked to a booking (redemption + additional services)."""
         try:
