@@ -2068,6 +2068,40 @@ async def list_bookings(
     )
 
     items = [_booking_to_list_item(b) for b in bookings]
+
+    # Enrich voucher_data.activation_datetime in a single batch query for redeemed bookings
+    voucher_ids_needed = list({
+        b.voucher_id
+        for b in bookings
+        if getattr(b, "voucher_id", None) is not None
+        and not (isinstance(getattr(b, "voucher_data", None), dict) and b.voucher_data.get("activation_datetime"))
+    })
+    if voucher_ids_needed:
+        try:
+            from app.voucher.infrastructure.models import GiftVoucher
+
+            v_rows = (
+                await booking_service._repo._session.execute(
+                    select(GiftVoucher.id, GiftVoucher.activation_datetime).where(
+                        GiftVoucher.id.in_(voucher_ids_needed)
+                    )
+                )
+            ).all()
+            act_by_vid = {
+                str(vid): act_dt.isoformat()
+                for vid, act_dt in v_rows
+                if act_dt is not None
+            }
+            if act_by_vid:
+                for b, item in zip(bookings, items):
+                    vid_str = str(getattr(b, "voucher_id", "") or "")
+                    if vid_str and vid_str in act_by_vid:
+                        vdata = dict(item.voucher_data) if isinstance(item.voucher_data, dict) else {}
+                        vdata["activation_datetime"] = act_by_vid[vid_str]
+                        item.voucher_data = vdata
+        except Exception:
+            pass
+
     paginated = make_paginated_response(
         items,
         count=total,
@@ -2119,6 +2153,40 @@ async def list_my_bookings(
     )
 
     items = [_booking_to_list_item(b) for b in bookings]
+
+    # Enrich voucher_data.activation_datetime in a single batch query for redeemed bookings
+    voucher_ids_needed = list({
+        b.voucher_id
+        for b in bookings
+        if getattr(b, "voucher_id", None) is not None
+        and not (isinstance(getattr(b, "voucher_data", None), dict) and b.voucher_data.get("activation_datetime"))
+    })
+    if voucher_ids_needed:
+        try:
+            from app.voucher.infrastructure.models import GiftVoucher
+
+            v_rows = (
+                await booking_service._repo._session.execute(
+                    select(GiftVoucher.id, GiftVoucher.activation_datetime).where(
+                        GiftVoucher.id.in_(voucher_ids_needed)
+                    )
+                )
+            ).all()
+            act_by_vid = {
+                str(vid): act_dt.isoformat()
+                for vid, act_dt in v_rows
+                if act_dt is not None
+            }
+            if act_by_vid:
+                for b, item in zip(bookings, items):
+                    vid_str = str(getattr(b, "voucher_id", "") or "")
+                    if vid_str and vid_str in act_by_vid:
+                        vdata = dict(item.voucher_data) if isinstance(item.voucher_data, dict) else {}
+                        vdata["activation_datetime"] = act_by_vid[vid_str]
+                        item.voucher_data = vdata
+        except Exception:
+            pass
+
     paginated = make_paginated_response(
         items,
         count=total,
