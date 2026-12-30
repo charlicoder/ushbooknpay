@@ -194,6 +194,7 @@ class BookingRepository:
         date_str: str | None = None,
         from_date: str | None = None,
         to_date: str | None = None,
+        date_field: str | None = None,
         customer_id: uuid.UUID | None = None,
         branch_id: uuid.UUID | None = None,
         therapist_id: uuid.UUID | None = None,
@@ -256,11 +257,19 @@ class BookingRepository:
                 )
             )
 
+        target_date_col = (
+            Booking.completed_at
+            if str(date_field or "").strip().lower() == "completed_at"
+            else Booking.appointment_start
+        )
+        if str(date_field or "").strip().lower() == "completed_at" and (date_str or from_date or to_date):
+            conditions.append(Booking.completed_at.is_not(None))
+
         if date_str:
             try:
                 d = date.fromisoformat(date_str.strip())
-                conditions.append(Booking.appointment_start >= local_midnight(d))
-                conditions.append(Booking.appointment_start < local_midnight(d + timedelta(days=1)))
+                conditions.append(target_date_col >= local_midnight(d))
+                conditions.append(target_date_col < local_midnight(d + timedelta(days=1)))
             except Exception:
                 pass
 
@@ -268,10 +277,10 @@ class BookingRepository:
             try:
                 if len(from_date) == 10:
                     d_from = date.fromisoformat(from_date.strip())
-                    conditions.append(Booking.appointment_start >= local_midnight(d_from))
+                    conditions.append(target_date_col >= local_midnight(d_from))
                 else:
                     dt_from = to_local_tz(datetime.fromisoformat(from_date.strip()))
-                    conditions.append(Booking.appointment_start >= dt_from)
+                    conditions.append(target_date_col >= dt_from)
             except Exception:
                 pass
 
@@ -279,10 +288,10 @@ class BookingRepository:
             try:
                 if len(to_date) == 10:
                     d_to = date.fromisoformat(to_date.strip())
-                    conditions.append(Booking.appointment_start < local_midnight(d_to + timedelta(days=1)))
+                    conditions.append(target_date_col < local_midnight(d_to + timedelta(days=1)))
                 else:
                     dt_to = to_local_tz(datetime.fromisoformat(to_date.strip()))
-                    conditions.append(Booking.appointment_start <= dt_to)
+                    conditions.append(target_date_col <= dt_to)
             except Exception:
                 pass
 
@@ -341,6 +350,7 @@ class BookingRepository:
         date_str: str | None = None,
         from_date: str | None = None,
         to_date: str | None = None,
+        date_field: str | None = None,
     ) -> tuple[list[Booking], int]:
         """
         List bookings for a customer with optional filters.
